@@ -20,13 +20,38 @@ function esc_attr( $s ) { return htmlspecialchars( (string) $s, ENT_QUOTES ); }
 function esc_attr__( $text, $domain = null ) { return esc_attr( $text ); }
 function sanitize_key( $key ) { return preg_replace( '~[^a-z0-9_-]~', '', strtolower( (string) $key ) ); }
 function add_action( ...$a ) { $GLOBALS['actions'][] = $a; }
-function add_filter( ...$a ) {}
+// sanitize_option_* filters are real (1.13.3): update_option() runs them as
+// WordPress does, so a test can register the settings sanitizer the way
+// register_setting() does and catch a second pass. Other filters stay no-ops.
+function add_filter( $tag = '', $cb = null, $prio = 10, $args = 1 ) {
+	if ( 0 === strpos( (string) $tag, 'sanitize_option_' ) ) {
+		$GLOBALS['wp_filters'][ $tag ][] = $cb;
+	}
+	return true;
+}
+function remove_filter( $tag, $cb, $prio = 10 ) {
+	foreach ( $GLOBALS['wp_filters'][ $tag ] ?? array() as $i => $f ) {
+		if ( $f == $cb ) { // phpcs:ignore -- callable arrays compare by value.
+			unset( $GLOBALS['wp_filters'][ $tag ][ $i ] );
+			return true;
+		}
+	}
+	return false;
+}
+function has_filter( $tag, $cb = false ) {
+	foreach ( $GLOBALS['wp_filters'][ $tag ] ?? array() as $f ) {
+		if ( false === $cb || $f == $cb ) { // phpcs:ignore
+			return 10;
+		}
+	}
+	return false;
+}
 function add_shortcode( ...$a ) {}
 function register_activation_hook( ...$a ) {}
 function register_deactivation_hook( ...$a ) {}
 function wp_schedule_single_event( ...$a ) { return true; }
 function spawn_cron( ...$a ) { return true; }
-function wp_unschedule_hook( ...$a ) { return 0; }
+function wp_unschedule_hook( $hook = '' ) { $GLOBALS['unscheduled'][] = $hook; return 0; }
 function sanitize_textarea_field( $s ) { return trim( (string) $s ); }
 function wp_unslash( $v ) { return $v; }
 function plugin_dir_path( $f ) { return rtrim( dirname( $f ), '/' ) . '/'; }
@@ -52,6 +77,17 @@ function get_option( $k, $d = false ) {
 	return array_key_exists( $k, $GLOBALS['wp_options'] ) ? $GLOBALS['wp_options'][ $k ] : $d;
 }
 function update_option( $k, $v ) {
+	foreach ( $GLOBALS['wp_filters'][ 'sanitize_option_' . $k ] ?? array() as $cb ) {
+		$v = call_user_func( $cb, $v );
+	}
+	// utf8mb3 mode (1.13.3): wpdb refuses a whole write that holds a 4-byte
+	// character on a utf8mb3 table, and update_option() returns false.
+	if ( ! empty( $GLOBALS['utf8mb3'] ) && preg_match( '/[\xF0-\xF4][\x80-\xBF]{3}/', serialize( $v ) ) ) {
+		return false;
+	}
+	if ( isset( $GLOBALS['refuse_option'] ) && $GLOBALS['refuse_option'] === $k ) {
+		return false;
+	}
 	$GLOBALS['wp_options'][ $k ] = $v;
 	return true;
 }
@@ -90,7 +126,7 @@ function get_stylesheet_directory() { global $FIXTURES; return $FIXTURES; }
 function wp_get_custom_css() { return ".customizer-added { background: #eee; }\n/* pasted from AI: ``` */\n.customizer-layout { width: 50%; }"; }
 function get_posts( $args ) { $GLOBALS['get_posts_args'][] = $args; return array( (object) array( 'ID' => 42 ) ); }
 function get_permalink( $p ) { return 'https://example.test/latest-post/'; }
-function apply_filters( $tag, $value ) { return $value; }
+function apply_filters( $tag, $value ) { return array_key_exists( $tag, $GLOBALS['filter_override'] ?? array() ) ? $GLOBALS['filter_override'][ $tag ] : $value; }
 function wp_json_encode( $d, $f = 0 ) { return json_encode( $d, $f ); }
 function size_format( $b ) { return $b >= 1024 ? round( $b / 1024, 1 ) . ' KB' : $b . ' B'; }
 class WP_Error {
@@ -105,6 +141,14 @@ function sanitize_text_field( $s ) { return trim( preg_replace( '~[\r\n\t]+~', '
 function delete_option( $k ) { unset( $GLOBALS['wp_options'][ $k ] ); return true; }
 function wp_remote_post( $url, $args = array() ) {
 	$GLOBALS['ai_requests'][] = array( 'url' => $url, 'args' => $args );
+	if ( ! empty( $GLOBALS['ai_response_queue'] ) ) { // 1.14.0: one answer per call, in order.
+		return array_shift( $GLOBALS['ai_response_queue'] );
+	}
+	if ( isset( $GLOBALS['ai_during_call'] ) ) { // Something that happens while the call is in flight.
+		$during = $GLOBALS['ai_during_call'];
+		unset( $GLOBALS['ai_during_call'] );
+		$during();
+	}
 	return $GLOBALS['ai_response'];
 }
 function wp_remote_request( $url, $args = array() ) {
@@ -127,6 +171,11 @@ function add_query_arg( $k, $v, $u ) { return $u . ( false === strpos( $u, '?' )
 function get_categories( $a = array() ) { return array( (object) array( 'term_id' => 7, 'name' => 'News' ) ); }
 function get_category_link( $c ) { return 'https://example.test/category/news/'; }
 function sanitize_file_name( $s ) { return preg_replace( '~[^A-Za-z0-9._-]~', '-', $s ); }
+// 1.14.0: settings-screen notices and the update notice's links.
+function add_settings_error( $setting, $code, $message, $type = 'error' ) { $GLOBALS['settings_errors'][] = array( 'setting' => $setting, 'code' => $code, 'message' => $message, 'type' => $type ); }
+function get_settings_errors( $setting = '' ) { return isset( $GLOBALS['settings_errors'] ) ? $GLOBALS['settings_errors'] : array(); }
+function admin_url( $p = '' ) { return 'https://example.test/wp-admin/' . ltrim( $p, '/' ); }
+function wp_nonce_url( $u, $a = -1 ) { return $u . ( false === strpos( $u, '?' ) ? '?' : '&' ) . '_wpnonce=' . substr( md5( (string) $a ), 0, 10 ); }
 
 $HOME_HTML = <<<HTML
 <!doctype html><html><head>
@@ -198,7 +247,7 @@ file_put_contents( $FIXTURES . '/style.css', "/* Theme Name: GP Child */\n.child
 
 // Style/script registration stubs, capturing inline CSS for the layer test.
 $GLOBALS['inline_css'] = array();
-function wp_style_is( $handle, $state ) { return 'generate-style' === $handle; }
+function wp_style_is( $handle, $state ) { return 'generate-style' === $handle && empty( $GLOBALS['no_gp_style'] ); }
 function wp_enqueue_style( ...$a ) {}
 function wp_add_inline_style( $handle, $css ) { $GLOBALS['inline_css'][] = array( $handle, $css ); }
 function wp_register_script( ...$a ) { $GLOBALS['scripts_registered'][] = $a[0]; }
@@ -209,6 +258,8 @@ function did_action( $hook ) { return 0; }
 function register_block_type( $path, $args = array() ) { $GLOBALS['blocks_registered'][] = array( $path, $args ); return true; }
 function get_block_wrapper_attributes( $extra = array() ) { return 'class="wp-block-gp-dark-mode-toggle"'; }
 function post_type_exists( $type ) { return ! empty( $GLOBALS['post_types'][ $type ] ); }
+function is_singular( ...$a ) { return ! empty( $GLOBALS['is_singular'] ); }
+function is_front_page() { return ! empty( $GLOBALS['is_front_page'] ); }
 
 // ---- load plugin (hook registrations hit the stubs harmlessly) ----
 require dirname( __DIR__ ) . '/gp-dark-mode.php';
@@ -373,6 +424,45 @@ $p_module    = strpos( $captured, 'GP Dark Mode module: gp-chrome' );
 $p_residue   = strpos( $captured, '.residue-marker' );
 check( 'generated: printed when enabled', false !== $p_generated );
 check( 'layers: full order framework < generated < module < additional', false !== $p_framework && $p_framework < $p_generated && $p_generated < $p_module && $p_module < $p_residue );
+
+// 1.13.3: no layer may close the <style> element it prints into. Two ways
+// past the old one-pass strip: a comment inside the tag name, which the
+// print-time minifier then removes, and a nested tag that the strip itself
+// reassembles. Checked with the minifier on and off, on GeneratePress and
+// on the standalone-stylesheet fallback.
+require_once OGM_GPDM_DIR . 'includes/class-ogm-gpdm-ai.php';
+$prev_settings = $GLOBALS['wp_options']['ogm_gpdm_settings'];
+$prev_gen      = get_option( OGM_GP_Dark_Mode::GEN_KEY );
+update_option( OGM_GPDM_AI::AI_CSS_KEY, '.ai-marker{color:red}</sty/**/le><img src=x onerror=alert(1)><</</scriptscript>' );
+$GLOBALS['wp_options']['ogm_gpdm_settings'] = array(
+	'enable_ai_css'     => 1,
+	'enable_custom_css' => 1,
+	'enable_generated'  => 1,
+	'modules'           => array(),
+	'custom_css'        => '.manual-marker{content:"a</</stylestyle>b"}</STY/* x */LE><script>alert(2)</script>',
+);
+update_option( OGM_GP_Dark_Mode::GEN_KEY, '.gen-marker{color:red}</</stylestyle><b>' );
+foreach ( array( true, false ) as $minify_on ) {
+	foreach ( array( false, true ) as $no_gp ) {
+		$GLOBALS['filter_override'] = array( 'ogm_gpdm_minify_css' => $minify_on );
+		$GLOBALS['no_gp_style']     = $no_gp;
+		reset_settings_cache( $plugin );
+		$GLOBALS['inline_css'] = array();
+		$plugin->enqueue_front_assets();
+		$printed = implode( "\n", array_column( $GLOBALS['inline_css'], 1 ) );
+		$label   = ( $minify_on ? 'minified' : 'unminified' ) . ( $no_gp ? ', non-GP' : ', GP' );
+		check( "breakout: no layer can close <style> ($label)", false !== strpos( $printed, '.ai-marker' ) && false !== strpos( $printed, '.manual-marker' ) && false !== strpos( $printed, '.gen-marker' ) && ! preg_match( '~</\s*(style|script)~i', $printed ), substr( $printed, -300 ) );
+	}
+}
+$GLOBALS['filter_override'] = array();
+$GLOBALS['no_gp_style']     = false;
+check( 'sanitize_css: nested tags stripped to a fixed point', false === stripos( OGM_GP_Dark_Mode::sanitize_css( '</</</stylestylestyle>x<<scriptscript' ), '</style' ) && false === stripos( OGM_GP_Dark_Mode::sanitize_css( '</</</stylestylestyle>x<<scriptscript' ), '<script' ) );
+check( 'breakout: escape keeps a CSS string\'s meaning', '.a::after{content:"\\3c /style>"}' === OGM_GP_Dark_Mode::escape_style_breakout( '.a::after{content:"</style>"}' ) && '.a{}\\3c /SCRIPT' === OGM_GP_Dark_Mode::escape_style_breakout( '.a{}</SCRIPT' ) && '.a>.b{}' === OGM_GP_Dark_Mode::escape_style_breakout( '.a>.b{}' ) );
+check( 'sanitize_css: real CSS untouched', '.a > .b[data-x="1"]::before{content:"<"}' === OGM_GP_Dark_Mode::sanitize_css( '.a > .b[data-x="1"]::before{content:"<"}' ) );
+delete_option( OGM_GPDM_AI::AI_CSS_KEY );
+update_option( OGM_GP_Dark_Mode::GEN_KEY, $prev_gen );
+$GLOBALS['wp_options']['ogm_gpdm_settings'] = $prev_settings;
+reset_settings_cache( $plugin );
 
 // sanitize_settings no longer smuggles generated_css into the settings array
 // (it lives in GEN_KEY), and unchecked module boxes sanitize to 0.
@@ -691,6 +781,7 @@ check( 'v1.4: done is not running', ! OGM_GPDM_AI::is_running() );
 
 // Cron callback failure: real provider error stored server-side, never in a URL.
 $GLOBALS['ai_response'] = array( 'code' => 401, 'body' => json_encode( array( 'error' => array( 'message' => 'invalid x-api-key' ) ) ) );
+OGM_GPDM_AI::set_status( 'running' ); // 1.13.3: the worker only runs a queued run.
 $plugin->run_ai_review_cron();
 $st = OGM_GPDM_AI::polled_status();
 check( 'v1.4: cron failure sets error + message', 'error' === $st['state'] && false !== strpos( $st['message'], 'invalid x-api-key' ) );
@@ -906,9 +997,36 @@ check( 'bg: a removed key ends the run with an explanation', 'error' === $polled
 // Cancel.
 $start_bg( array( 'ai_provider' => 'anthropic', 'ai_api_key_anthropic' => 'sk-bg', 'ai_mode' => 'background' ) );
 OGM_GPDM_AI::patch_status( array( 'mode' => 'background', 'phase' => 'submitted', 'provider' => 'anthropic', 'job' => array( 'id' => 'msgbatch_c', 'budget' => 32000 ) ) );
+// 1.13.3: the cancel's answer counts. A timeout or 5xx is reported and the
+// run stays tracked (it's still running and billing at the provider).
+$GLOBALS['ai_requests'] = array();
+$GLOBALS['ai_response'] = new WP_Error( 'http_request_failed', 'cURL error 28: Operation timed out' );
+$cancel = OGM_GPDM_AI::cancel_job( $plugin );
+check( 'bg: a cancel that times out is an error, and the run keeps its job', is_wp_error( $cancel ) && false !== strpos( $cancel->get_error_message(), 'timed out' ) && 'running' === OGM_GPDM_AI::status()['state'] && 'msgbatch_c' === OGM_GPDM_AI::status()['job']['id'] );
+$GLOBALS['ai_response'] = array( 'code' => 503, 'body' => '{"error":{"message":"overloaded"}}' );
+$cancel = OGM_GPDM_AI::cancel_job( $plugin );
+check( 'bg: a 5xx cancel is an error, and the run keeps its job', is_wp_error( $cancel ) && 'running' === OGM_GPDM_AI::status()['state'] && 'msgbatch_c' === OGM_GPDM_AI::status()['job']['id'] );
+// Accepted: Anthropic deletes a batch only once it has ended, so the run
+// stays open as "canceling" and the collector closes it and deletes it.
+$GLOBALS['ai_requests'] = array();
 $GLOBALS['ai_response'] = $json_ok( array( 'id' => 'msgbatch_c', 'processing_status' => 'canceling' ) );
 $cancel = OGM_GPDM_AI::cancel_job( $plugin );
-check( 'bg: cancel asks Anthropic to cancel and closes the run', true === $cancel && null !== $find_req( 'batches/msgbatch_c/cancel' ) && 'error' === OGM_GPDM_AI::status()['state'] && 'Review canceled.' === OGM_GPDM_AI::status()['message'] );
+$st     = OGM_GPDM_AI::status();
+check( 'bg: Anthropic cancel accepted → still tracked as canceling', 'canceling' === $cancel && null !== $find_req( 'batches/msgbatch_c/cancel' ) && 'running' === $st['state'] && ! empty( $st['canceling'] ) && 'msgbatch_c' === $st['job']['id'] && null === $find_req( 'batches/msgbatch_c', 'DELETE' ) );
+$force_check();
+$GLOBALS['ai_get'] = array(
+	'results/msgbatch_c' => array( 'code' => 200, 'body' => json_encode( array( 'custom_id' => 'gpdm-review', 'result' => array( 'type' => 'canceled' ) ) ) . "\n" ),
+	'batches/msgbatch_c' => $json_ok( array( 'id' => 'msgbatch_c', 'processing_status' => 'ended', 'results_url' => 'https://api.anthropic.com/v1/messages/batches/results/msgbatch_c' ) ),
+);
+$polled = OGM_GPDM_AI::polled_status( $plugin );
+check( 'bg: the ended, canceled batch closes the run and is deleted at Anthropic', 'error' === $polled['state'] && 'Review canceled.' === $polled['message'] && null !== $find_req( 'batches/msgbatch_c', 'DELETE' ) );
+// OpenAI: a canceled response can be deleted straight away.
+$start_bg( array( 'ai_provider' => 'openai', 'ai_api_key_openai' => 'sk-oa', 'ai_mode' => 'background' ) );
+OGM_GPDM_AI::patch_status( array( 'mode' => 'background', 'phase' => 'submitted', 'provider' => 'openai', 'job' => array( 'id' => 'resp_c', 'budget' => 32000 ) ) );
+$GLOBALS['ai_requests'] = array();
+$GLOBALS['ai_response'] = $json_ok( array( 'id' => 'resp_c', 'status' => 'cancelled' ) );
+$cancel = OGM_GPDM_AI::cancel_job( $plugin );
+check( 'bg: OpenAI cancel closes the run and deletes the stored response', true === $cancel && null !== $find_req( 'responses/resp_c/cancel' ) && null !== $find_req( 'responses/resp_c', 'DELETE' ) && 'error' === OGM_GPDM_AI::status()['state'] && 'Review canceled.' === OGM_GPDM_AI::status()['message'] );
 OGM_GPDM_AI::set_status( 'running' );
 OGM_GPDM_AI::patch_status( array( 'mode' => 'direct', 'phase' => 'calling' ) );
 check( 'bg: a direct call can’t be canceled', is_wp_error( OGM_GPDM_AI::cancel_job( $plugin ) ) );
@@ -1008,6 +1126,52 @@ OGM_GPDM_AI::set_status( 'running' );
 $GLOBALS['ai_response'] = $json_ok( array( 'id' => 'msgbatch_w', 'processing_status' => 'in_progress' ) );
 $plugin->run_ai_review_cron();
 check( 'worker: a submitted job stays running (no premature done)', 'running' === OGM_GPDM_AI::status()['state'] && 'msgbatch_w' === OGM_GPDM_AI::status()['job']['id'] );
+
+// ---- 1.13.3: run ids and the direct-call deadline ----
+// A live Max call isn't ruled dead because the cron queue was slow: the
+// deadline runs from when the call began (SPEC), not from the click.
+$GLOBALS['wp_options']['ogm_gpdm_settings'] = array( 'ai_provider' => 'anthropic', 'ai_api_key_anthropic' => 'sk-x', 'ai_mode' => 'direct' );
+reset_settings_cache( $plugin );
+delete_option( OGM_GPDM_AI::CAPPED_KEY );
+OGM_GPDM_AI::set_status( 'running' );
+OGM_GPDM_AI::patch_status( array( 'mode' => 'direct', 'phase' => 'calling', 'started' => time() - 905, 'phase_at' => time() - 600, 'effort' => 'max' ) );
+check( 'deadline: a Max call 10 min in (15 after the click) is still live', OGM_GPDM_AI::is_running() && 'running' === OGM_GPDM_AI::polled_status( $plugin )['state'] );
+OGM_GPDM_AI::patch_status( array( 'phase_at' => time() - 901 ) );
+check( 'deadline: past its own timeout + 60 s, the host ended it', 'error' === OGM_GPDM_AI::polled_status( $plugin )['state'] );
+
+// Each run's cron event carries its id; an event for another run makes no call.
+$st_a = OGM_GPDM_AI::set_status( 'running' );
+$st_b = OGM_GPDM_AI::set_status( 'running' );
+check( 'run id: each run gets its own', ! empty( $st_a['run'] ) && ! empty( $st_b['run'] ) && $st_a['run'] !== $st_b['run'] );
+$GLOBALS['ai_requests'] = array();
+$plugin->run_ai_review_cron( $st_a['run'] );
+check( 'run id: an event for an older run makes no call and leaves the status alone', array() === $GLOBALS['ai_requests'] && 'running' === OGM_GPDM_AI::status()['state'] && 'queued' === OGM_GPDM_AI::status()['phase'] && $st_b['run'] === OGM_GPDM_AI::status()['run'] );
+
+// A queued run ruled "never started": its event goes, and if it fires anyway
+// it makes no paid call after the page said the run failed.
+$st_q = OGM_GPDM_AI::set_status( 'running' );
+OGM_GPDM_AI::patch_status( array( 'started' => time() - 1000 ) );
+$GLOBALS['unscheduled'] = array();
+check( 'run id: a queued run past the window is ruled dead', false !== strpos( OGM_GPDM_AI::polled_status( $plugin )['message'], 'WP-Cron' ) );
+check( 'run id: …and its cron event is unscheduled', in_array( 'ogm_gpdm_run_ai_review', $GLOBALS['unscheduled'], true ) );
+$GLOBALS['ai_requests'] = array();
+$plugin->run_ai_review_cron( $st_q['run'] );
+check( 'run id: the dead run\'s late event makes no paid call', array() === $GLOBALS['ai_requests'] && 'error' === OGM_GPDM_AI::status()['state'] );
+
+// A call that finishes after a newer run started must not close that run
+// (dropping its batch id, so the batch was never collected or deleted).
+$st_old = OGM_GPDM_AI::set_status( 'running' );
+$GLOBALS['ai_requests']    = array();
+$GLOBALS['ai_response']    = $json_ok( array( 'stop_reason' => 'end_turn', 'content' => array( array( 'type' => 'text', 'text' => $css_reply ) ) ) );
+$GLOBALS['ai_during_call'] = function () {
+	OGM_GPDM_AI::set_status( 'running' );
+	OGM_GPDM_AI::patch_status( array( 'mode' => 'background', 'phase' => 'submitted', 'provider' => 'anthropic', 'job' => array( 'id' => 'msgbatch_new', 'budget' => 32000 ) ) );
+};
+$plugin->run_ai_review_cron( $st_old['run'] );
+$st = OGM_GPDM_AI::status();
+check( 'run id: the old run did call the model', 1 === count( $GLOBALS['ai_requests'] ) );
+check( 'run id: a late finish leaves the newer run running with its job id', 'running' === $st['state'] && isset( $st['job']['id'] ) && 'msgbatch_new' === $st['job']['id'] && $st_old['run'] !== $st['run'] );
+delete_option( OGM_GPDM_AI::STATUS_KEY );
 
 $GLOBALS['ai_get'] = array();
 delete_option( OGM_GPDM_AI::STATUS_KEY );
@@ -1179,6 +1343,37 @@ check( 'paste: a full reply becomes a proposal (notes + css)', true === $r1 && f
 delete_option( OGM_GPDM_AI::PROPOSAL_KEY );
 check( 'paste: bare CSS without data-theme still accepted', true === OGM_GPDM_AI::store_pasted_proposal( ':root { --x: #000; }' ) && false !== strpos( OGM_GPDM_AI::proposal()['css'], '--x' ) );
 check( 'paste: empty or CSS-less input rejected', is_wp_error( OGM_GPDM_AI::store_pasted_proposal( '   ' ) ) && is_wp_error( OGM_GPDM_AI::store_pasted_proposal( 'Thanks, all done!' ) ) );
+// 1.13.3: a reply copied as rendered text loses its ``` lines. Its prose goes
+// to the notes; a cut-off selection is refused instead of replacing the layer.
+delete_option( OGM_GPDM_AI::PROPOSAL_KEY );
+$r_rendered = OGM_GPDM_AI::store_pasted_proposal( "I tested these live on the homepage.\n- Header: the logo plate keeps its white.\n\nhtml[data-theme=\"dark\"] .site-footer a { color: #ddd; }" );
+$pp         = OGM_GPDM_AI::proposal();
+check( 'paste: rendered reply — prose to the notes, CSS starts at the rule', true === $r_rendered && 0 === strpos( $pp['css'], 'html[data-theme="dark"] .site-footer a' ) && false !== strpos( $pp['notes'], 'logo plate' ) );
+delete_option( OGM_GPDM_AI::PROPOSAL_KEY );
+$r_cut = OGM_GPDM_AI::store_pasted_proposal( "html[data-theme=\"dark\"] .a { color: #fff; }\nhtml[data-theme=\"dark\"] .b { color:" );
+check( 'paste: a cut-off selection is refused, nothing stored', is_wp_error( $r_cut ) && false !== strpos( $r_cut->get_error_message(), '```css' ) && null === OGM_GPDM_AI::proposal() );
+check( 'paste: cut-off bare CSS (no data-theme) refused too', is_wp_error( OGM_GPDM_AI::store_pasted_proposal( ':root { --x: #000;' ) ) );
+
+// 1.13.3: on a utf8mb3 options table one emoji made WordPress refuse the
+// whole proposal write; store_proposal() ignored that, the page said "a
+// proposal is ready" and showed the OLD proposal.
+update_option( OGM_GPDM_AI::PROPOSAL_KEY, array( 'css' => '.old-proposal{}', 'notes' => '', 'provider' => 'X', 'model' => 'Y', 'created' => '2026-11-01 10:00:00' ), false );
+$GLOBALS['utf8mb3'] = true;
+$r_moon = OGM_GPDM_AI::store_pasted_proposal( "\u{1F319} Darkened the footer.\n\n```css\nhtml[data-theme=\"dark\"] .moon::before { content: \"\u{1F319} night\"; }\n```" );
+$pp     = OGM_GPDM_AI::proposal();
+check( 'utf8mb3: a reply with an emoji is stored, not lost', true === $r_moon && false !== strpos( $pp['css'], '.moon' ) );
+check( 'utf8mb3: 4-byte characters stored as a CSS escape and an HTML entity', false !== strpos( $pp['css'], 'content: "\\01F319 night"' ) && 0 === strpos( $pp['notes'], '&#x1F319; Darkened' ) );
+$GLOBALS['refuse_option'] = OGM_GPDM_AI::PROPOSAL_KEY;
+$r_refused = OGM_GPDM_AI::store_pasted_proposal( "```css\nhtml[data-theme=\"dark\"] .brand-new { color: #fff; }\n```" );
+unset( $GLOBALS['refuse_option'] );
+check( 'store: a refused write is an error, never "ready" over the old proposal', is_wp_error( $r_refused ) && false === strpos( OGM_GPDM_AI::proposal()['css'], '.brand-new' ) );
+$plugin->sanitize_settings( array( 'ai_instructions' => "Make the \u{1F319} icon white" ) );
+check( 'utf8mb3: instructions with an emoji are saved', 'Make the &#x1F319; icon white' === get_option( 'ogm_gpdm_ai_instructions' ) );
+check( 'utf8mb3: the instructions box shows the emoji again', "Make the \u{1F319} icon white" === OGM_GPDM_AI::readable_text( get_option( 'ogm_gpdm_ai_instructions' ) ) );
+$GLOBALS['utf8mb3'] = false;
+check( 'storable: BMP text and CSS untouched', 'Fix the ✅ footer — “now”' === OGM_GPDM_AI::storable_text( 'Fix the ✅ footer — “now”' ) && '.a::after{content:"→ ✓"}' === OGM_GPDM_AI::storable_css( '.a::after{content:"→ ✓"}' ) );
+delete_option( OGM_GPDM_AI::PROPOSAL_KEY );
+delete_option( 'ogm_gpdm_ai_instructions' );
 delete_option( OGM_GPDM_AI::PROPOSAL_KEY );
 delete_option( OGM_GPDM_AI::AI_CSS_KEY );
 
@@ -1206,6 +1401,18 @@ reset_settings_cache( $plugin );
 check( 'gp surfaces: palette stored but disabled → the override is back', false !== strpos( $plugin->modules_css(), '.site-header' ) );
 delete_option( OGM_GP_Dark_Mode::GEN_KEY );
 unset( $GLOBALS['wp_options']['generate_settings'] );
+
+
+// ---- 1.13.3: a model id saved under the other provider is dropped ----
+$san = $plugin->sanitize_settings( array( 'ai_provider' => 'openai', 'ai_model' => 'claude-sonnet-5-5' ) );
+check( 'model guard: a Claude id under OpenAI falls back to the provider default', '' === $san['ai_model'] );
+$san = $plugin->sanitize_settings( array( 'ai_provider' => 'anthropic', 'ai_model' => 'gpt-6.1-sol' ) );
+check( 'model guard: an OpenAI id under Anthropic falls back too', '' === $san['ai_model'] );
+$san = $plugin->sanitize_settings( array( 'ai_provider' => 'anthropic', 'ai_model' => 'o4-mini' ) );
+check( 'model guard: an o-series id under Anthropic falls back too', '' === $san['ai_model'] );
+$san = $plugin->sanitize_settings( array( 'ai_provider' => 'openai', 'ai_model' => 'gpt-6.1-sol' ) );
+$san2 = $plugin->sanitize_settings( array( 'ai_provider' => 'anthropic', 'ai_model' => 'claude-opus-5-5' ) );
+check( 'model guard: matching ids are kept', 'gpt-6.1-sol' === $san['ai_model'] && 'claude-opus-5-5' === $san2['ai_model'] );
 
 
 // ---- v1.11.1: review instructions ride Save Settings ----
@@ -1307,6 +1514,24 @@ check( 'apply with keys: the file\'s key replaces; an empty one doesn\'t erase',
 OGM_GPDM_Transfer::undo( $plugin );
 check( 'undo after a keyed import: this site\'s key back', 'sk-ant-SITE-B' === $plugin->settings()['ai_api_key_anthropic'] );
 
+// 1.13.3: with the settings sanitizer registered (as register_setting() does
+// on every admin request), update_option() runs it a SECOND time on the
+// already-clean row. A site that had NO key, imported a keyed file, then
+// clicked Undo must end with no key — the second pass read the cleared ''
+// as "keep the stored key" and kept the imported one.
+$keyed_before = $GLOBALS['wp_options']['ogm_gpdm_settings'];
+$GLOBALS['wp_options']['ogm_gpdm_settings']['ai_api_key_anthropic'] = '';
+reset_settings_cache( $plugin );
+add_filter( 'sanitize_option_' . OGM_GP_Dark_Mode::OPT_KEY, array( $plugin, 'sanitize_settings' ) );
+OGM_GPDM_Transfer::apply( $plugin, $with_keys );
+check( 'sanitizer registered: a keyed import lands the file\'s key', 'sk-ant-SITE-A' === $plugin->settings()['ai_api_key_anthropic'] );
+OGM_GPDM_Transfer::undo( $plugin );
+check( 'sanitizer registered: undo removes a key the site never had', '' === $plugin->settings()['ai_api_key_anthropic'] && 'sk-oa-SITE-B' === $plugin->settings()['ai_api_key_openai'] );
+check( 'sanitizer registered: still attached after the import writes', 10 === has_filter( 'sanitize_option_' . OGM_GP_Dark_Mode::OPT_KEY, array( $plugin, 'sanitize_settings' ) ) );
+remove_filter( 'sanitize_option_' . OGM_GP_Dark_Mode::OPT_KEY, array( $plugin, 'sanitize_settings' ) );
+$GLOBALS['wp_options']['ogm_gpdm_settings'] = $keyed_before;
+reset_settings_cache( $plugin );
+
 // Imported CSS is sanitized like any other layer.
 $hostile = json_decode( json_encode( $doc ), true );
 $hostile['ai_css'] = '.x{color:red}</style><script>alert(1)</script>';
@@ -1334,6 +1559,448 @@ delete_option( OGM_GPDM_Transfer::BACKUP_KEY );
 delete_option( OGM_GPDM_AI::INSTRUCTIONS_KEY );
 delete_option( OGM_GPDM_AI::AI_CSS_KEY );
 delete_option( OGM_GP_Dark_Mode::GEN_KEY );
+
+// ---- 1.13.2: the branded header prints the brand kit's logo as the h1 ----
+$hdr = new ReflectionMethod( $plugin, 'render_header' );
+if ( PHP_VERSION_ID < 80100 ) {
+	$hdr->setAccessible( true ); // A no-op since PHP 8.1, deprecated in 8.5.
+}
+ob_start();
+$hdr->invoke( $plugin );
+$hdr_html = (string) ob_get_clean();
+check( 'brand header: the h1 is the logo image, named for screen readers', 1 === preg_match( '#<h1 class="ogm-gpdm-logo"><img src="[^"]*assets/img/logo\.svg\?ver=' . preg_quote( OGM_GPDM_VERSION, '#' ) . '" width="260" height="36" alt="GP Dark Mode"></h1>#', $hdr_html ) );
+check( 'brand header: tagline and version pill kept, old dashicon mark gone', false !== strpos( $hdr_html, 'by Orchard Grove Media' ) && false !== strpos( $hdr_html, 'v' . OGM_GPDM_VERSION ) && false === strpos( $hdr_html, 'dashicons' ) );
+check( 'brand header: the logo file ships, outlined (no text or fonts) and with no external references', is_file( OGM_GPDM_DIR . 'assets/img/logo.svg' ) && 0 === preg_match( '#<text|<image|href=|font-family|<style#', (string) file_get_contents( OGM_GPDM_DIR . 'assets/img/logo.svg' ) ) );
+
+// =====================================================================
+// 1.14.0
+// =====================================================================
+require_once OGM_GPDM_DIR . 'includes/class-ogm-gpdm-css.php';
+$snap_options = $GLOBALS['wp_options'];
+$printed_gp   = function () use ( $plugin ) {
+	reset_settings_cache( $plugin );
+	$GLOBALS['inline_css'] = array();
+	$plugin->enqueue_front_assets();
+	foreach ( $GLOBALS['inline_css'] as $entry ) {
+		if ( 'generate-style' === $entry[0] ) {
+			return $entry[1];
+		}
+	}
+	return '';
+};
+
+// ---- (1) a layer left open is closed off where it ends ----
+// The live symptom: one missing brace in the Manual CSS took GeneratePress's
+// :root Global Colors (printed after it in the same <style>) with it.
+update_option( OGM_GP_Dark_Mode::GEN_KEY, "html[data-theme=\"dark\"] {\n\t--base-3: #121212;\n}\n/* palette note", true );
+update_option( OGM_GPDM_AI::AI_CSS_KEY, 'html[data-theme="dark"] .ai-open::after { content: "moon', true );
+$GLOBALS['wp_options']['ogm_gpdm_settings'] = array(
+	'enable_generated'  => 1,
+	'enable_ai_css'     => 1,
+	'enable_custom_css' => 1,
+	'modules'           => array( 'gp-chrome' => 1 ),
+	'custom_css'        => "html[data-theme=\"dark\"] .manual-open { color: #fff;\nhtml[data-theme=\"dark\"] .after { color: #eee; }\n",
+);
+foreach ( array( true, false ) as $minify_on ) {
+	$GLOBALS['filter_override'] = array( 'ogm_gpdm_minify_css' => $minify_on );
+	$printed  = $printed_gp();
+	$label    = $minify_on ? 'minified' : 'unminified';
+	$ai_at    = strrpos( substr( $printed, 0, (int) strpos( $printed, '.ai-open' ) ), "\n" );
+	$man_at   = strrpos( substr( $printed, 0, (int) strpos( $printed, '.manual-open' ) ), "\n" );
+	check( "containment ($label): every layer printed", false !== strpos( $printed, '--base-3' ) && false !== strpos( $printed, '.ai-open' ) && false !== strpos( $printed, '.manual-open' ) );
+	check( "containment ($label): the palette's open comment ends before the next layer", false !== $ai_at && '' === OGM_GPDM_CSS::balance( substr( $printed, 0, $ai_at ) )['tail'] );
+	check( "containment ($label): the AI layer's open string ends before the Manual CSS", false !== $man_at && $man_at > $ai_at && '' === OGM_GPDM_CSS::balance( substr( $printed, 0, $man_at ) )['tail'] );
+	check( "containment ($label): GeneratePress's :root colors printed after stay a rule of their own", null === OGM_GPDM_CSS::balance( $printed . "\n:root{--accent:#1e73be}" )['issue'] );
+}
+$GLOBALS['filter_override'] = array();
+// The framework and modules ship balanced, so they print as they are.
+check( 'containment: shipped layers printed untouched', false !== strpos( $printed, OGM_GP_Dark_Mode::framework_css() ) && false !== strpos( $printed, $plugin->modules_css() ) );
+
+// ---- (1) Manual CSS with a problem is saved, with a warning ----
+$GLOBALS['settings_errors'] = array();
+$bad_manual = "html[data-theme=\"dark\"] .a { color: #fff;\nhtml[data-theme=\"dark\"] .b { color: #eee; }";
+$san        = $plugin->sanitize_settings( array( 'custom_css' => $bad_manual ) );
+$plugin->sanitize_settings( array( 'custom_css' => $bad_manual ) ); // options.php can run the sanitizer twice on one save.
+$warn = $GLOBALS['settings_errors'];
+check( 'manual warning: the CSS is saved as typed', $bad_manual === $san['custom_css'] );
+check( 'manual warning: one warning, even when the sanitizer runs twice', 1 === count( $warn ) && 'ogm_gpdm_manual_unbalanced' === $warn[0]['code'] && 'warning' === $warn[0]['type'] && OGM_GP_Dark_Mode::OPT_KEY === $warn[0]['setting'] );
+check( 'manual warning: says it saved, names the line, and what visitors get', 0 === strpos( $warn[0]['message'], 'Settings saved, but' ) && false !== strpos( $warn[0]['message'], 'the { on line 1 has no matching }' ) && false !== strpos( $warn[0]['message'], 'closed off where the Manual CSS ends' ) );
+$GLOBALS['settings_errors'] = array();
+$plugin->sanitize_settings( array( 'custom_css' => ".a { color: red; };\n.b { color: blue; }" ) );
+check( 'manual warning: the "};" typo is named, without the closing-off sentence', 1 === count( $GLOBALS['settings_errors'] ) && false !== strpos( $GLOBALS['settings_errors'][0]['message'], 'the ; on line 1 is outside any rule' ) && false === strpos( $GLOBALS['settings_errors'][0]['message'], 'closed off' ) );
+$GLOBALS['settings_errors'] = array();
+$plugin->sanitize_settings( array( 'custom_css' => '.ok { color: red; }' ) );
+$plugin->sanitize_settings( array( 'default_theme' => 'dark' ) );
+check( 'manual warning: none for whole CSS, or a save without the field', array() === $GLOBALS['settings_errors'] );
+
+// ---- (2) 4-byte characters on a utf8mb3 options table ----
+$GLOBALS['utf8mb3'] = true;
+$moon_css = "html[data-theme=\"dark\"] .moon::before { content: \"\u{1F319}\"; }";
+$row      = $plugin->sanitize_settings( array( 'custom_css' => $moon_css, 'ai_model' => "claude-opus-5-5 \u{1F680}" ) );
+check( 'utf8mb3: Manual CSS with an emoji is saved (was: the whole row refused)', true === $plugin->write_settings( $row ) && false !== strpos( $plugin->custom_css(), '.moon' ) );
+check( 'utf8mb3: stored as a CSS escape, shown in the Manual box as the emoji', false !== strpos( $plugin->custom_css(), '\\01F319' ) && $moon_css === OGM_GPDM_AI::readable_css( $plugin->custom_css() ) );
+check( 'utf8mb3: the Manual box is filled through readable_css()', false !== strpos( (string) file_get_contents( OGM_GPDM_DIR . 'gp-dark-mode.php' ), 'esc_textarea( OGM_GPDM_AI::readable_css( $this->custom_css() ) )' ) );
+$GLOBALS['wp_options']['ogm_gpdm_settings']['enable_custom_css'] = 1;
+check( 'utf8mb3: the front end prints the escape (the same character to a browser)', false !== strpos( $printed_gp(), 'content: "\\01F319"' ) );
+check( 'checked write: a refused settings row is an error, never "saved"', ( function () use ( $plugin, $row ) { $GLOBALS['refuse_option'] = OGM_GP_Dark_Mode::OPT_KEY; $r = $plugin->write_settings( $row ); unset( $GLOBALS['refuse_option'] ); return is_wp_error( $r ) && 'ogm_gpdm_write_failed' === $r->get_error_code(); } )() );
+$GLOBALS['wp_options']['ogm_gpdm_settings']['custom_css'] = '';
+
+// The contrast check: emoji in a selector or a sample, and half an emoji
+// (the browser cut a long string in the middle of one).
+$emoji_check = $browser;
+$emoji_check['pages'][0]['failures'][0]['sample']   = "Join \u{1F44D} now";
+$emoji_check['pages'][0]['failures'][1]['selector'] = ".menu-\u{1F319} a";
+$emoji_json = str_replace( 'Join', 'Cut \\ud83c Join', json_encode( $emoji_check ) );
+$esaved     = OGM_GPDM_Audit::save_from_json( $emoji_json );
+check( 'utf8mb3: a contrast check with emoji and a cut-off emoji is stored', is_array( $esaved ) && null !== OGM_GPDM_Audit::get() );
+check( 'utf8mb3: the cut-off half becomes U+FFFD, emoji become escapes', is_array( $esaved ) && false !== strpos( $esaved['pages'][0]['failures'][0]['sample'], "Cut \u{FFFD} Join &#x1F44D; now" ) && false !== strpos( $esaved['pages'][0]['failures'][1]['selector'], '.menu-\\01F319 a' ) );
+$GLOBALS['refuse_option'] = OGM_GPDM_Audit::OPTION;
+check( 'checked write: a refused contrast check is an error', is_wp_error( OGM_GPDM_Audit::save_from_json( json_encode( $browser ) ) ) );
+unset( $GLOBALS['refuse_option'] );
+delete_option( OGM_GPDM_Audit::OPTION );
+$audit_js = (string) file_get_contents( OGM_GPDM_DIR . 'assets/admin/gp-dark-mode-audit.js' );
+check( 'audit script: long strings cut without splitting an emoji', false !== strpos( $audit_js, 'function cut(' ) && 0 === preg_match( '~\.slice\(\s*0,\s*(?:60|150|200)\s*\)~', $audit_js ) );
+
+// An import file with emoji in every layer and in the instructions.
+$emoji_doc = json_decode( json_encode( $doc ), true );
+$emoji_doc['manual_css']      = ".m::before { content: \"\u{1F319}\"; }";
+$emoji_doc['ai_css']          = ".a::before { content: \"\u{2B50}\u{1F31F}\"; }";
+$emoji_doc['generated_css']   = "html[data-theme=\"dark\"] { --x: #000; } /* \u{1F3A8} */";
+$emoji_doc['ai_instructions'] = "Keep the \u{1F319} icon";
+$emoji_import = OGM_GPDM_Transfer::parse( json_encode( $emoji_doc ) );
+$applied      = OGM_GPDM_Transfer::apply( $plugin, $emoji_import );
+check( 'utf8mb3: an import with emoji lands every part', true === $applied && false !== strpos( $plugin->custom_css(), '\\01F319' ) && false !== strpos( OGM_GPDM_AI::ai_css(), '\\01F31F' ) && false !== strpos( $plugin->generated_css(), '\\01F3A8' ) && 'Keep the &#x1F319; icon' === get_option( OGM_GPDM_AI::INSTRUCTIONS_KEY ) );
+check( 'import undo after an emoji import', true === OGM_GPDM_Transfer::undo( $plugin ) );
+$GLOBALS['refuse_option'] = OGM_GPDM_AI::AI_CSS_KEY;
+$refused = OGM_GPDM_Transfer::apply( $plugin, $emoji_import );
+unset( $GLOBALS['refuse_option'] );
+check( 'checked import: a refused part is named, and Undo is offered', is_wp_error( $refused ) && 'ogm_gpdm_import_write_failed' === $refused->get_error_code() && false !== strpos( $refused->get_error_message(), 'AI stylesheet' ) && null !== OGM_GPDM_Transfer::backup() );
+check( 'checked import: Undo puts the rest back', true === OGM_GPDM_Transfer::undo( $plugin ) );
+$GLOBALS['refuse_option'] = OGM_GPDM_Transfer::BACKUP_KEY;
+$no_backup = OGM_GPDM_Transfer::apply( $plugin, $emoji_import );
+unset( $GLOBALS['refuse_option'] );
+check( 'checked import: without a backup nothing is imported', is_wp_error( $no_backup ) && 'ogm_gpdm_import_backup_failed' === $no_backup->get_error_code() && false === strpos( $plugin->custom_css(), '01F319' ) );
+$GLOBALS['utf8mb3'] = false;
+
+// Apply / Restore: every write checked; nothing half-done.
+update_option( OGM_GPDM_AI::AI_CSS_KEY, '.current-ai{}', true );
+update_option( OGM_GPDM_AI::BACKUP_KEY, array( 'css' => '.older-backup{}', 'created' => '2026-11-01 10:00:00' ), false );
+OGM_GPDM_AI::store_pasted_proposal( "```css\nhtml[data-theme=\"dark\"] .new-proposal { color: #fff; }\n```" );
+$GLOBALS['refuse_option'] = OGM_GPDM_AI::AI_CSS_KEY;
+$r = OGM_GPDM_AI::apply_proposal( $plugin );
+unset( $GLOBALS['refuse_option'] );
+check( 'apply: a refused stylesheet write is an error; proposal, stylesheet and backup unchanged', is_wp_error( $r ) && null !== OGM_GPDM_AI::proposal() && '.current-ai{}' === OGM_GPDM_AI::ai_css() && '.older-backup{}' === OGM_GPDM_AI::backup()['css'] );
+$GLOBALS['refuse_option'] = OGM_GPDM_AI::BACKUP_KEY;
+$r = OGM_GPDM_AI::apply_proposal( $plugin );
+unset( $GLOBALS['refuse_option'] );
+check( 'apply: a refused backup write changes nothing', is_wp_error( $r ) && null !== OGM_GPDM_AI::proposal() && '.current-ai{}' === OGM_GPDM_AI::ai_css() );
+check( 'apply: succeeds once the database takes it', true === OGM_GPDM_AI::apply_proposal( $plugin ) && false !== strpos( OGM_GPDM_AI::ai_css(), '.new-proposal' ) && '.current-ai{}' === OGM_GPDM_AI::backup()['css'] );
+$GLOBALS['refuse_option'] = OGM_GPDM_AI::BACKUP_KEY;
+$r = OGM_GPDM_AI::restore_backup( $plugin );
+unset( $GLOBALS['refuse_option'] );
+check( 'restore: a refused backup write puts the current stylesheet back', is_wp_error( $r ) && false !== strpos( OGM_GPDM_AI::ai_css(), '.new-proposal' ) && '.current-ai{}' === OGM_GPDM_AI::backup()['css'] );
+$GLOBALS['refuse_option'] = OGM_GPDM_AI::AI_CSS_KEY;
+$r = OGM_GPDM_AI::restore_backup( $plugin );
+unset( $GLOBALS['refuse_option'] );
+check( 'restore: a refused stylesheet write changes nothing', is_wp_error( $r ) && false !== strpos( OGM_GPDM_AI::ai_css(), '.new-proposal' ) && '.current-ai{}' === OGM_GPDM_AI::backup()['css'] );
+delete_option( OGM_GPDM_AI::BACKUP_KEY );
+delete_option( OGM_GPDM_AI::AI_CSS_KEY );
+
+// A background result the database refuses is collected again at the next
+// check (twice), not thrown away with the provider's copy.
+$start_bg( array( 'ai_provider' => 'anthropic', 'ai_api_key_anthropic' => 'sk-bg', 'ai_mode' => 'background' ) );
+OGM_GPDM_AI::patch_status( array( 'mode' => 'background', 'phase' => 'submitted', 'provider' => 'anthropic', 'model' => 'claude-opus-5-5', 'effort' => 'medium', 'checked' => time() - 60, 'job' => array( 'id' => 'msgbatch_9', 'budget' => 32000 ) ) );
+$GLOBALS['ai_get'] = array( 'results/msgbatch_9' => $jsonl( array( 'type' => 'succeeded', 'message' => array( 'stop_reason' => 'end_turn', 'content' => array( array( 'type' => 'text', 'text' => $css_reply ) ) ) ) ), 'batches/msgbatch_9' => $ended );
+$GLOBALS['refuse_option'] = OGM_GPDM_AI::PROPOSAL_KEY;
+$p1 = OGM_GPDM_AI::polled_status( $plugin );
+check( 'bg store retry: a refused result keeps the run and the batch', 'running' === $p1['state'] && false !== strpos( $p1['message'], 'saving it failed' ) && 1 === OGM_GPDM_AI::status()['store_failures'] && null === $find_req( 'batches/msgbatch_9', 'DELETE' ) );
+unset( $GLOBALS['refuse_option'] );
+$force_check();
+$p2 = OGM_GPDM_AI::polled_status( $plugin );
+check( 'bg store retry: the next check stores it', 'done' === $p2['state'] && null !== OGM_GPDM_AI::proposal() && false !== strpos( OGM_GPDM_AI::proposal()['css'], '.bg-test' ) && null !== $find_req( 'batches/msgbatch_9', 'DELETE' ) );
+$start_bg( array( 'ai_provider' => 'anthropic', 'ai_api_key_anthropic' => 'sk-bg', 'ai_mode' => 'background' ) );
+OGM_GPDM_AI::patch_status( array( 'mode' => 'background', 'phase' => 'submitted', 'provider' => 'anthropic', 'model' => 'claude-opus-5-5', 'effort' => 'medium', 'checked' => time() - 60, 'job' => array( 'id' => 'msgbatch_9', 'budget' => 32000 ) ) );
+$GLOBALS['ai_get'] = array( 'results/msgbatch_9' => $jsonl( array( 'type' => 'succeeded', 'message' => array( 'stop_reason' => 'end_turn', 'content' => array( array( 'type' => 'text', 'text' => $css_reply ) ) ) ) ), 'batches/msgbatch_9' => $ended );
+$GLOBALS['refuse_option'] = OGM_GPDM_AI::PROPOSAL_KEY;
+OGM_GPDM_AI::polled_status( $plugin );
+$force_check();
+OGM_GPDM_AI::polled_status( $plugin );
+$force_check();
+$p3 = OGM_GPDM_AI::polled_status( $plugin );
+unset( $GLOBALS['refuse_option'] );
+check( 'bg store retry: the third refusal ends the run with the reason', 'error' === $p3['state'] && false !== strpos( $p3['message'], 'database refused' ) && null !== $find_req( 'batches/msgbatch_9', 'DELETE' ) );
+
+// ---- (4) effort by Claude version, and one retry when a model refuses it ----
+delete_option( OGM_GPDM_AI::PLAIN_MODELS_KEY );
+$GLOBALS['wp_options']['ogm_gpdm_settings'] = array( 'ai_provider' => 'anthropic', 'ai_api_key_anthropic' => 'sk-test', 'ai_model' => 'claude-opus-6', 'ai_effort' => 'high', 'ai_mode' => 'direct' );
+reset_settings_cache( $plugin );
+check( 'effort summary: a future Claude gets High', 'With the saved settings a review uses claude-opus-6 at Effort High: a reply allowance of 48,000 tokens and a time limit of 11 minutes.' === OGM_GP_Dark_Mode::effort_summary( $plugin->settings() ) );
+$ok_reply = array( 'code' => 200, 'body' => json_encode( array( 'stop_reason' => 'end_turn', 'content' => array( array( 'type' => 'text', 'text' => "```css\nhtml[data-theme=\"dark\"] .retry-ok { color: #fff; }\n```" ) ) ) ) );
+$GLOBALS['ai_requests']       = array();
+$GLOBALS['ai_response_queue'] = array( array( 'code' => 400, 'body' => '{"type":"error","error":{"type":"invalid_request_error","message":"output_config.effort: Extra inputs are not permitted"}}' ), $ok_reply );
+$r      = OGM_GPDM_AI::run_review( $plugin );
+$first  = json_decode( $GLOBALS['ai_requests'][0]['args']['body'], true );
+$second = isset( $GLOBALS['ai_requests'][1] ) ? json_decode( $GLOBALS['ai_requests'][1]['args']['body'], true ) : array();
+check( 'effort retry: a 400 naming the parameter is retried once and succeeds', true === $r && 2 === count( $GLOBALS['ai_requests'] ) && false !== strpos( OGM_GPDM_AI::proposal()['css'], '.retry-ok' ) );
+check( 'effort retry: first request had effort + fallbacks, the retry neither', 'high' === $first['output_config']['effort'] && 'default' === $first['fallbacks'] && ! isset( $second['output_config'] ) && ! isset( $second['fallbacks'] ) && ! isset( $GLOBALS['ai_requests'][1]['args']['headers']['anthropic-beta'] ) );
+check( 'effort retry: the allowance still follows Effort', 48000 === $second['max_tokens'] && 660 === $GLOBALS['ai_requests'][1]['args']['timeout'] );
+check( 'effort retry: the model is remembered; the next review sends no effort at all', in_array( 'claude-opus-6', (array) get_option( OGM_GPDM_AI::PLAIN_MODELS_KEY, array() ), true ) && ! OGM_GPDM_AI::sends_effort_params( 'claude-opus-6' ) && ( function () use ( $plugin, $ok_reply ) { $GLOBALS['ai_requests'] = array(); $GLOBALS['ai_response'] = $ok_reply; OGM_GPDM_AI::run_review( $plugin ); $b = json_decode( $GLOBALS['ai_requests'][0]['args']['body'], true ); return 1 === count( $GLOBALS['ai_requests'] ) && ! isset( $b['output_config'] ); } )() );
+check( 'effort summary: says the model refused Effort', false !== strpos( OGM_GP_Dark_Mode::effort_summary( $plugin->settings() ), 'refused the Effort setting once, so none is sent' ) );
+$GLOBALS['ai_requests']       = array();
+$GLOBALS['ai_response_queue'] = array( array( 'code' => 400, 'body' => '{"error":{"message":"output_config: not permitted"}}' ), $ok_reply );
+$r = OGM_GPDM_AI::run_review( $plugin );
+check( 'effort retry: never loops (a plain model\'s 400 is just an error)', is_wp_error( $r ) && 1 === count( $GLOBALS['ai_requests'] ) );
+delete_option( OGM_GPDM_AI::PLAIN_MODELS_KEY );
+$GLOBALS['ai_requests']       = array();
+$GLOBALS['ai_response_queue'] = array( array( 'code' => 400, 'body' => '{"error":{"message":"max_tokens: 48000 > 32000, the maximum allowed"}}' ), $ok_reply );
+$r = OGM_GPDM_AI::run_review( $plugin );
+check( 'effort retry: other 400s are not retried', is_wp_error( $r ) && 1 === count( $GLOBALS['ai_requests'] ) && false === get_option( OGM_GPDM_AI::PLAIN_MODELS_KEY ) );
+$GLOBALS['ai_response_queue'] = array();
+// A batch refused for the parameter: remembered, and the owner told to run again.
+$polled = $run_ended( array( 'type' => 'errored', 'error' => array( 'type' => 'error', 'error' => array( 'type' => 'invalid_request_error', 'message' => 'output_config.effort: Extra inputs are not permitted' ) ) ) );
+check( 'effort batch: refused for effort → remembered, "run it again"', 'error' === $polled['state'] && false !== strpos( $polled['message'], 'Run the review again' ) && ! OGM_GPDM_AI::sends_effort_params( 'claude-opus-5-5' ) );
+delete_option( OGM_GPDM_AI::PLAIN_MODELS_KEY );
+check( 'effort summary: a model with no Effort', 'With the saved settings a review uses gpt-4o, which takes no Effort setting: a reply allowance of 16,000 tokens and a time limit of 4 minutes.' === OGM_GP_Dark_Mode::effort_summary( array( 'ai_provider' => 'openai', 'ai_model' => 'gpt-4o', 'ai_effort' => 'high' ) ) );
+check( 'effort summary: the provider default model when none is saved', 0 === strpos( OGM_GP_Dark_Mode::effort_summary( array( 'ai_provider' => 'anthropic', 'ai_model' => '' ) ), 'With the saved settings a review uses claude-opus-5-5 at Effort Medium' ) );
+delete_option( OGM_GPDM_AI::PROPOSAL_KEY );
+OGM_GPDM_AI::set_status( 'idle' );
+
+// ---- (3) the installed version, and a notice of what visitors see differently ----
+$notice_ids = function () { $n = get_option( OGM_GP_Dark_Mode::NOTICE_KEY, null ); return is_array( $n ) ? $n['items'] : null; };
+$GLOBALS['wp_options']['generate_settings'] = array( 'global_colors' => array( array( 'slug' => 'base-3', 'color' => '#ffffff' ) ), 'header_background_color' => 'var(--base-3)' );
+unset( $GLOBALS['wp_options'][ OGM_GP_Dark_Mode::OPT_KEY ], $GLOBALS['wp_options'][ OGM_GP_Dark_Mode::VERSION_KEY ], $GLOBALS['wp_options'][ OGM_GP_Dark_Mode::NOTICE_KEY ] );
+OGM_GP_Dark_Mode::activate();
+$plugin->maybe_upgrade();
+check( 'version: a fresh install records it, with no notice', OGM_GPDM_VERSION === get_option( OGM_GP_Dark_Mode::VERSION_KEY ) && null === $notice_ids() && '' === $plugin->upgrade_notice_html() );
+unset( $GLOBALS['wp_options'][ OGM_GP_Dark_Mode::OPT_KEY ], $GLOBALS['wp_options'][ OGM_GP_Dark_Mode::VERSION_KEY ] );
+$plugin->maybe_upgrade();
+$GLOBALS['wp_options'][ OGM_GP_Dark_Mode::OPT_KEY ] = array( 'modules' => array( 'gp-chrome' => 1 ), 'enable_ai_css' => 1, 'custom_css' => '' );
+$plugin->maybe_upgrade();
+check( 'version: no settings row (a new sub-site) — recorded quietly; a first save is no "update"', OGM_GPDM_VERSION === get_option( OGM_GP_Dark_Mode::VERSION_KEY ) && null === $notice_ids() );
+
+// Updated from before 1.14.0: the version is unknown.
+$pre114 = array( 'default_theme' => 'light', 'accent_nav' => 0, 'modules' => array( 'gp-chrome' => 1 ), 'enable_ai_css' => 1, 'custom_css' => '.mine{}' );
+$GLOBALS['wp_options'][ OGM_GP_Dark_Mode::OPT_KEY ] = $pre114;
+unset( $GLOBALS['wp_options'][ OGM_GP_Dark_Mode::VERSION_KEY ] );
+reset_settings_cache( $plugin );
+$plugin->maybe_upgrade();
+$n    = get_option( OGM_GP_Dark_Mode::NOTICE_KEY );
+$html = $plugin->upgrade_notice_html();
+check( 'notice: an update from an unknown version lists every change', is_array( $n ) && '' === $n['from'] && array( 'menu', 'surfaces', 'theme-accent', 'fields' ) === $n['items'] && OGM_GPDM_VERSION === get_option( OGM_GP_Dark_Mode::VERSION_KEY ) );
+check( 'notice: no setting is changed', $pre114 === $GLOBALS['wp_options'][ OGM_GP_Dark_Mode::OPT_KEY ] );
+check( 'notice: says the old version is unknown, shows what applies here', false !== strpos( $html, 'can’t tell what this site ran before' ) && false !== strpos( $html, 'menu bar is no longer filled' ) && false !== strpos( $html, 'GeneratePress areas that are light' ) && false !== strpos( $html, 'grey border' ) && false === strpos( $html, 'applies again in light mode' ) );
+check( 'notice: one-click way back for the menu, nonced, plus cache advice and Dismiss', false !== strpos( $html, 'Keep the accent-colored menu' ) && false !== strpos( $html, 'admin-post.php?action=ogm_gpdm_keep_accent_nav&amp;_wpnonce=' ) && false !== strpos( $html, 'None of your settings were changed' ) && false !== strpos( $html, 'purge it' ) && false !== strpos( $html, 'action=ogm_gpdm_dismiss_upgrade' ) );
+$plugin->maybe_upgrade();
+check( 'notice: idempotent', $n === get_option( OGM_GP_Dark_Mode::NOTICE_KEY ) );
+$GLOBALS['wp_options'][ OGM_GP_Dark_Mode::OPT_KEY ]['accent_nav'] = 1;
+reset_settings_cache( $plugin );
+check( 'notice: with the accent menu on, the menu line goes', false === strpos( $plugin->upgrade_notice_html(), 'Keep the accent-colored menu' ) && false !== strpos( $plugin->upgrade_notice_html(), 'grey border' ) );
+$GLOBALS['wp_options'][ OGM_GP_Dark_Mode::OPT_KEY ] = array_merge( $pre114, array( 'modules' => array( 'gp-chrome' => 0 ) ) );
+reset_settings_cache( $plugin );
+check( 'notice: with the GeneratePress module off, the menu and surface lines go', false === strpos( $plugin->upgrade_notice_html(), 'menu bar' ) && false === strpos( $plugin->upgrade_notice_html(), 'GeneratePress areas' ) );
+$GLOBALS['wp_options'][ OGM_GP_Dark_Mode::OPT_KEY ] = $pre114;
+reset_settings_cache( $plugin );
+// "Keep the accent-colored menu": the setting through write_settings, then the line drops.
+$drop = new ReflectionMethod( OGM_GP_Dark_Mode::class, 'drop_notice_item' );
+if ( PHP_VERSION_ID < 80100 ) {
+	$drop->setAccessible( true );
+}
+$keep_row               = get_option( OGM_GP_Dark_Mode::OPT_KEY );
+$keep_row['accent_nav'] = 1;
+check( 'keep accent menu: the setting is written', true === $plugin->write_settings( $keep_row ) && 1 === $plugin->settings()['accent_nav'] );
+$drop->invoke( null, 'menu' );
+check( 'keep accent menu: its line leaves the notice, the rest stay', array( 'surfaces', 'theme-accent', 'fields' ) === $notice_ids() );
+foreach ( array( 'surfaces', 'theme-accent', 'fields' ) as $id ) {
+	$drop->invoke( null, $id );
+}
+check( 'notice: gone once every line is dropped', null === $notice_ids() );
+
+// Updated from a recorded version: only what changed since.
+$GLOBALS['wp_options'][ OGM_GP_Dark_Mode::OPT_KEY ] = $pre114;
+reset_settings_cache( $plugin );
+update_option( OGM_GP_Dark_Mode::VERSION_KEY, '1.11.5' );
+$plugin->maybe_upgrade();
+$n = get_option( OGM_GP_Dark_Mode::NOTICE_KEY );
+check( 'notice: from 1.11.5, only the 1.12.x changes', is_array( $n ) && '1.11.5' === $n['from'] && array( 'theme-accent', 'fields' ) === $n['items'] );
+check( 'notice: names both versions', false !== strpos( $plugin->upgrade_notice_html(), 'updated from 1.11.5 to ' . OGM_GPDM_VERSION ) );
+update_option( OGM_GP_Dark_Mode::VERSION_KEY, '1.10.0' );
+$plugin->maybe_upgrade();
+$n = get_option( OGM_GP_Dark_Mode::NOTICE_KEY );
+check( 'notice: a second update while one shows merges, keeping the older start', '1.11.5' === $n['from'] && array( 'theme-accent', 'fields', 'menu', 'surfaces' ) === $n['items'] );
+delete_option( OGM_GP_Dark_Mode::NOTICE_KEY );
+update_option( OGM_GP_Dark_Mode::VERSION_KEY, '1.12.2' );
+$plugin->maybe_upgrade();
+check( 'notice: none when nothing visible changed since the recorded version', null === $notice_ids() && OGM_GPDM_VERSION === get_option( OGM_GP_Dark_Mode::VERSION_KEY ) );
+update_option( OGM_GP_Dark_Mode::VERSION_KEY, '99.0.0' );
+$plugin->maybe_upgrade();
+check( 'notice: none after a downgrade', null === $notice_ids() && OGM_GPDM_VERSION === get_option( OGM_GP_Dark_Mode::VERSION_KEY ) );
+update_option( OGM_GP_Dark_Mode::NOTICE_KEY, array( 'from' => '', 'items' => array( 'menu' ) ) );
+update_option( OGM_GPDM_AI::PLAIN_MODELS_KEY, array( 'claude-x' ) );
+update_option( OGM_GP_Dark_Mode::VERSION_KEY, '1.10.0' );
+OGM_GP_Dark_Mode::reset_all();
+check( 'cleanup: Reset clears the notice and remembered models, and starts as a fresh install', null === $notice_ids() && false === get_option( OGM_GPDM_AI::PLAIN_MODELS_KEY ) && OGM_GPDM_VERSION === get_option( OGM_GP_Dark_Mode::VERSION_KEY ) );
+$uninstall = (string) file_get_contents( OGM_GPDM_DIR . 'uninstall.php' );
+check( 'cleanup: uninstall removes the new options', false !== strpos( $uninstall, "'ogm_gpdm_version'" ) && false !== strpos( $uninstall, "'ogm_gpdm_upgrade_notice'" ) && false !== strpos( $uninstall, "'ogm_gpdm_ai_plain_models'" ) );
+foreach ( OGM_GP_Dark_Mode::visible_changes() as $id => $c ) {
+	check( "visible change '$id': a released version, wording and a known condition", version_compare( $c['version'], OGM_GPDM_VERSION, '<=' ) && '' !== $c['text'] && in_array( $c['applies'], array( 'always', 'plain-menu', 'gp-chrome', 'not-gp' ), true ) );
+}
+
+// ---- 1.15.0: reader text size buttons ----
+$ts_snap = $GLOBALS['wp_options'];
+$ts_page = function ( array $settings, $singular, $front = false ) use ( $plugin ) {
+	$GLOBALS['wp_options']['ogm_gpdm_settings'] = $settings;
+	$GLOBALS['is_singular']                     = $singular;
+	$GLOBALS['is_front_page']                   = $front;
+	reset_settings_cache( $plugin );
+	$GLOBALS['inline_css']       = array();
+	$GLOBALS['scripts_enqueued'] = array();
+	$plugin->enqueue_front_assets();
+	ob_start();
+	$plugin->print_head_script();
+	$head = ob_get_clean();
+	ob_start();
+	$plugin->render_menu_bar_text_size();
+	$bar = ob_get_clean();
+	return array(
+		'css'  => implode( "\n", array_map( function ( $e ) { return $e[1]; }, $GLOBALS['inline_css'] ) ),
+		'head' => $head,
+		'bar'  => $bar,
+		'js'   => in_array( 'gp-dark-mode-toggle', $GLOBALS['scripts_enqueued'], true ),
+	);
+};
+$ts_base = array( 'default_theme' => 'light', 'show_toggle' => 0, 'enable_custom_css' => 1, 'custom_css' => '.ts-manual { color: red; }' );
+$ts_on   = array_merge( $ts_base, array( 'text_size' => 1 ) );
+
+check( 'text size: off by default', 0 === OGM_GP_Dark_Mode::defaults()['text_size'] );
+check( 'text size: saved as 0 or 1', 1 === $plugin->sanitize_settings( array( 'text_size' => 'yes' ) )['text_size'] && 0 === $plugin->sanitize_settings( array() )['text_size'] );
+
+$off = $ts_page( $ts_base, true );
+check( 'text size off: no stylesheet, no head code, no buttons, no script', false === strpos( $off['css'], 'data-text-size' ) && false === strpos( $off['css'], 'gpdm-text-size' ) && false === strpos( $off['head'], 'text-size' ) && '' === $off['bar'] && ! $off['js'] );
+check( 'text size off: the shortcode prints nothing', '' === $plugin->shortcode_text_size() );
+
+$on = $ts_page( $ts_on, true );
+$ts_raw = OGM_GP_Dark_Mode::text_size_css();
+check( 'text size on: the stylesheet prints', false !== strpos( $on['css'], ':root[data-text-size="large"]' ) && false !== strpos( $on['css'], '.gpdm-text-size' ) );
+$ts_without = str_replace( array( "\n" . OGM_GPDM_CSS::minify( $ts_raw ), "\n" . $ts_raw ), '', $on['css'] );
+check( 'text size on: it only adds its own stylesheet (everything else prints as before)', $ts_without !== $on['css'] && $ts_without === $off['css'] );
+check( 'text size on: printed straight after the framework, before the site\'s layers', strpos( $on['css'], '--gpdm-text-scale' ) < strpos( $on['css'], '.ts-manual' ) );
+check( 'text size on: the head script applies the saved size (localStorage, then cookie) before paint', false !== strpos( $on['head'], "localStorage.getItem('text-size')" ) && false !== strpos( $on['head'], "getCookie('text-size')" ) && false !== strpos( $on['head'], "d.setAttribute('data-text-size', size)" ) && false !== strpos( $on['head'], "size === 'large' || size === 'larger'" ) );
+check( 'text size on: the head script still parses its config and sets the theme', false !== strpos( $on['head'], "d.setAttribute('data-theme', theme)" ) && substr_count( $on['head'], '<script' ) === 1 );
+check( 'text size on: the script loads for the buttons with the dark-mode toggle hidden', $on['js'] );
+
+// The buttons.
+$bar = $on['bar'];
+check( 'buttons: a labelled group of three toggle buttons', 1 === substr_count( $bar, 'role="group" aria-label="Text size"' ) && 3 === substr_count( $bar, '<button type="button" class="gpdm-ts-btn"' ) && 3 === substr_count( $bar, 'aria-pressed=' ) );
+check( 'buttons: Normal, Large and Larger, Normal pressed until the script reads the reader\'s choice', false !== strpos( $bar, 'data-gpdm-size="normal" aria-pressed="true" aria-label="Normal text"' ) && false !== strpos( $bar, 'data-gpdm-size="large" aria-pressed="false" aria-label="Large text"' ) && false !== strpos( $bar, 'data-gpdm-size="larger" aria-pressed="false" aria-label="Larger text"' ) );
+check( 'buttons: inline SVG glyphs growing in size, no text in a site font', 3 === substr_count( $bar, '<svg viewBox="0 0 16 16"' ) && false !== strpos( $bar, 'width="12" height="12"' ) && false !== strpos( $bar, 'width="15" height="15"' ) && false !== strpos( $bar, 'width="18" height="18"' ) && '' === trim( strip_tags( $bar ) ) && 3 === substr_count( $bar, 'aria-hidden="true" focusable="false"' ) );
+check( 'buttons: no ids (GeneratePress prints the menu bar twice)', false === strpos( $bar, ' id=' ) );
+$ts_prio = null;
+$tg_prio = null;
+foreach ( $GLOBALS['actions'] as $hooked ) {
+	if ( 'generate_menu_bar_items' === $hooked[0] && is_array( $hooked[1] ) ) {
+		if ( 'render_menu_bar_text_size' === $hooked[1][1] ) {
+			$ts_prio = $hooked[2];
+		} elseif ( 'render_menu_bar_toggle' === $hooked[1][1] ) {
+			$tg_prio = $hooked[2];
+		}
+	}
+}
+check( 'buttons: in the menu bar just before the dark-mode toggle', null !== $ts_prio && null !== $tg_prio && $ts_prio < $tg_prio );
+
+$archive = $ts_page( $ts_on, false );
+check( 'buttons: not on archives (no post text there); the stylesheet still prints for shortcodes', '' === $archive['bar'] && ! $archive['js'] && false !== strpos( $archive['css'], '.gpdm-text-size' ) );
+$front = $ts_page( $ts_on, true, true );
+check( 'buttons: not on the front page', '' === $front['bar'] );
+$GLOBALS['filter_override'] = array( 'ogm_gpdm_show_text_size' => true );
+$forced = $ts_page( $ts_on, false );
+$GLOBALS['filter_override'] = array();
+check( 'buttons: a filter can show them on any page', '' !== $forced['bar'] && $forced['js'] );
+$with_toggle = $ts_page( array_merge( $ts_on, array( 'show_toggle' => 1 ) ), false );
+check( 'buttons: the script still loads for the toggle on pages without the buttons', $with_toggle['js'] );
+
+$ts_page( $ts_on, false );
+$GLOBALS['scripts_enqueued'] = array();
+$sc = $plugin->shortcode_text_size();
+check( 'shortcode: [gp_text_size] prints the buttons anywhere and loads their script', false !== strpos( $sc, 'class="gpdm-text-size"' ) && in_array( 'gp-dark-mode-toggle', $GLOBALS['scripts_enqueued'], true ) );
+$GLOBALS['scripts_enqueued'] = array();
+check( 'shortcode: [gp_dark_mode_toggle] still prints the toggle and loads the script', false !== strpos( $plugin->shortcode_toggle(), 'class="dm-toggle"' ) && in_array( 'gp-dark-mode-toggle', $GLOBALS['scripts_enqueued'], true ) );
+
+$GLOBALS['no_gp_style'] = true;
+$plain = $ts_page( $ts_on, true );
+$GLOBALS['no_gp_style'] = false;
+check( 'text size on, not GeneratePress: the stylesheet prints after the framework file', false !== strpos( $plain['css'], ':root[data-text-size="larger"]' ) && 'gp-dark-mode-core' === $GLOBALS['inline_css'][0][0] );
+
+// Export / import.
+$GLOBALS['wp_options']['ogm_gpdm_settings'] = $ts_on;
+reset_settings_cache( $plugin );
+$ts_doc = OGM_GPDM_Transfer::build_export( $plugin );
+check( 'transfer: exported', 1 === $ts_doc['settings']['text_size'] );
+$ts_old = $ts_doc;
+unset( $ts_old['settings']['text_size'] );
+$ts_old['version'] = '1.14.0';
+OGM_GPDM_Transfer::apply( $plugin, OGM_GPDM_Transfer::parse( json_encode( $ts_old ) ) );
+reset_settings_cache( $plugin );
+check( 'transfer: a file from before 1.15.0 keeps this site\'s choice', 1 === $plugin->settings()['text_size'] );
+$ts_none = $ts_doc;
+$ts_none['settings']['text_size'] = 0;
+$ts_diff = OGM_GPDM_Transfer::diff( $plugin, OGM_GPDM_Transfer::parse( json_encode( $ts_none ) ) );
+check( 'transfer: the preview names the change', in_array( array( 'Text size buttons', 'On', 'Off' ), $ts_diff['settings'], true ) );
+OGM_GPDM_Transfer::apply( $plugin, OGM_GPDM_Transfer::parse( json_encode( $ts_none ) ) );
+reset_settings_cache( $plugin );
+check( 'transfer: applied', 0 === $plugin->settings()['text_size'] );
+
+// The Settings tab row and the sidebar line.
+if ( ! function_exists( 'checked' ) ) { function checked( $a, $b = true, $echo = true ) { $r = ( (string) $a === (string) $b ) ? " checked='checked'" : ''; if ( $echo ) { echo $r; } return $r; } }
+if ( ! function_exists( 'selected' ) ) { function selected( $a, $b = true, $echo = true ) { $r = ( (string) $a === (string) $b ) ? " selected='selected'" : ''; if ( $echo ) { echo $r; } return $r; } }
+if ( ! function_exists( 'human_time_diff' ) ) { function human_time_diff( $a, $b = 0 ) { return '1 min'; } }
+if ( ! function_exists( 'is_multisite' ) ) { function is_multisite() { return false; } }
+$ts_render = function ( $method, array $settings ) use ( $plugin ) {
+	$GLOBALS['wp_options']['ogm_gpdm_settings'] = $settings;
+	reset_settings_cache( $plugin );
+	$m = new ReflectionMethod( $plugin, $method );
+	if ( PHP_VERSION_ID < 80100 ) {
+		$m->setAccessible( true );
+	}
+	ob_start();
+	try {
+		$m->invoke( $plugin, $plugin->settings() );
+	} catch ( Throwable $e ) {
+		echo 'RENDER ERROR: ' . $e->getMessage();
+	}
+	return (string) ob_get_clean();
+};
+$tab_on  = $ts_render( 'render_tab_settings', $ts_on );
+$tab_off = $ts_render( 'render_tab_settings', $ts_base );
+check( 'settings tab: renders to the end with the new row', false === strpos( $tab_on, 'RENDER ERROR' ) && false === strpos( $tab_off, 'RENDER ERROR' ) && false !== strpos( $tab_on, '>Text size buttons</th>' ) );
+check( 'settings tab: the checkbox saves into the settings and shows its state', false !== strpos( $tab_on, 'name="ogm_gpdm_settings[text_size]" value="1"  checked=\'checked\'' ) && false !== strpos( $tab_off, 'name="ogm_gpdm_settings[text_size]" value="1"  />' ) );
+check( 'settings tab: says what grows, what doesn\'t, and the shortcode', false !== strpos( $tab_on, 'Large (115%) and Larger (130%)' ) && false !== strpos( $tab_on, 'headings, images, embeds and ads keep their size' ) && false !== strpos( $tab_on, '<code>[gp_text_size]</code>' ) );
+$side_on  = $ts_render( 'render_sidebar', $ts_on );
+$side_off = $ts_render( 'render_sidebar', $ts_base );
+check( 'sidebar: Text size buttons On / Off', false !== strpos( $side_on, '<span class="ogm-gpdm-dot is-on"></span><span class="label">Text size buttons</span><span class="value">On</span>' ) && false !== strpos( $side_off, '<span class="label">Text size buttons</span><span class="value">Off</span>' ) );
+
+$GLOBALS['wp_options']   = $ts_snap;
+$GLOBALS['is_singular']  = false;
+$GLOBALS['is_front_page'] = false;
+reset_settings_cache( $plugin );
+
+// ---- golden output: what visitors get, frozen for two sites ----
+// A failure here means the printed CSS changed. If visitors will see the
+// difference, add it to OGM_GP_Dark_Mode::visible_changes(); then refresh
+// the fixtures with: UPDATE_GOLDEN=1 php tests/smoke.php
+require_once __DIR__ . '/golden-scenarios.php';
+foreach ( array_keys( gpdm_golden_scenarios() ) as $gname ) {
+	$gfile = __DIR__ . '/fixtures/golden-' . $gname . '.css';
+	$gnow  = gpdm_golden_css( $plugin, $gname );
+	if ( getenv( 'UPDATE_GOLDEN' ) ) {
+		file_put_contents( $gfile, $gnow );
+		echo "(golden-$gname.css updated)\n";
+	}
+	$gwas = is_file( $gfile ) ? (string) file_get_contents( $gfile ) : '';
+	check( "golden ($gname): printed CSS unchanged — if it changed on purpose, add a visible_changes() entry, then UPDATE_GOLDEN=1", '' !== $gwas && $gwas === $gnow );
+}
+
+$GLOBALS['wp_options'] = $snap_options;
+reset_settings_cache( $plugin );
 
 echo "\n$pass passed, $fail failed\n";
 echo 'Sample bundle: ' . strlen( $md ) . " bytes -> sample-bundle.md\n";

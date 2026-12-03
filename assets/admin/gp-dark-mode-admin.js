@@ -46,12 +46,12 @@ jQuery( function ( $ ) {
 		return $( '#ogm-gpdm-ai-provider' ).val();
 	}
 
-	function rebuild( models ) {
+	function rebuild( models, keep ) {
 		var $sel = $( '#ogm-gpdm-ai-model' );
 		if ( ! $sel.length ) {
 			return;
 		}
-		var current  = $sel.val();
+		var current  = undefined !== keep ? keep : $sel.val();
 		var provider = currentProvider();
 		var list     = ( models || ( cfg.choices && cfg.choices[ provider ] ) || [] ).slice();
 
@@ -81,8 +81,15 @@ jQuery( function ( $ ) {
 		} );
 	}
 
+	// A model id belongs to one provider (1.13.3): switching provider must not
+	// carry a Claude id over to OpenAI or back. Each provider gets back the
+	// model last picked under it, else its default.
+	var modelFor      = {};
+	var shownProvider = currentProvider();
 	$( document ).on( 'change', '#ogm-gpdm-ai-provider', function () {
-		rebuild( null );
+		modelFor[ shownProvider ] = $( '#ogm-gpdm-ai-model' ).val() || '';
+		shownProvider             = currentProvider();
+		rebuild( null, modelFor[ shownProvider ] || '' );
 		syncKeyRows();
 	} );
 
@@ -294,7 +301,9 @@ jQuery( function ( $ ) {
 		}
 		$detail.text( data.mode === 'background' ? ( data.message || '' ) : '' );
 
-		if ( data.mode === 'background' && ! $el.find( '.ogm-gpdm-ai-cancel' ).length ) {
+		if ( data.canceling ) {
+			$el.find( '.ogm-gpdm-ai-cancel' ).remove(); // Already asked; the provider is stopping it.
+		} else if ( data.mode === 'background' && ! $el.find( '.ogm-gpdm-ai-cancel' ).length ) {
 			// type="button" — this lives inside the settings form.
 			$el.append(
 				$( '<button/>' )
@@ -309,11 +318,29 @@ jQuery( function ( $ ) {
 		e.preventDefault();
 		var $btn = $( this ).prop( 'disabled', true );
 		$.post( ajaxurl, { action: 'ogm_gpdm_ai_cancel', nonce: cfg.ai_nonce, t: Date.now() } ).always( function ( resp ) {
+			var data = resp && resp.data ? resp.data : {};
+			if ( resp && resp.success && data.canceling ) {
+				// Anthropic is stopping the batch (1.13.3): keep following the
+				// run — the poll closes it once the batch has ended.
+				$btn.remove();
+				aiStatusEl().find( '.ogm-gpdm-progress-detail' ).text( data.message || '' );
+				return;
+			}
+			if ( resp && ! resp.success ) {
+				// The provider didn't confirm: the review is still running. Its
+				// own element, so the next poll's detail text doesn't hide it.
+				$btn.prop( 'disabled', false );
+				var $note = aiStatusEl().find( '.ogm-gpdm-cancel-note' );
+				if ( ! $note.length ) {
+					$note = $( '<span/>' ).addClass( 'ogm-gpdm-cancel-note ogm-gpdm-refresh-error' );
+					aiStatusEl().append( ' ', $note );
+				}
+				$note.text( data.message || 'Could not cancel the review.' );
+				return;
+			}
 			aiCanceled = true;
 			aiProgressStop();
-			aiStatusEl().removeClass( 'ogm-gpdm-refresh-error' ).text(
-				resp && resp.success ? 'Review canceled.' : ( ( resp && resp.data && resp.data.message ) || 'Could not cancel the review.' )
-			);
+			aiStatusEl().removeClass( 'ogm-gpdm-refresh-error' ).text( data.message || 'Review canceled.' );
 			$btn.remove();
 			$( '#ogm-gpdm-run-review' ).prop( 'disabled', false );
 		} );
@@ -556,7 +583,8 @@ jQuery( function ( $ ) {
 		$.post( ajaxurl, {
 			action: 'ogm_gpdm_refresh_models',
 			nonce: cfg.refresh_nonce,
-			provider: currentProvider()
+			provider: currentProvider(),
+			t: Date.now() // A cache-buster — some hosts cache identical admin-ajax POSTs.
 		} ).done( function ( resp ) {
 			if ( resp && resp.success && resp.data && resp.data.models ) {
 				cfg.choices = cfg.choices || {};

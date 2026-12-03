@@ -1,0 +1,104 @@
+/**
+ * GP Dark Mode — reader text size (1.15.0).
+ *
+ * Printed only while "Text size buttons" is on. The head script copies the
+ * reader's saved choice onto <html> as data-text-size="large" or "larger"
+ * before first paint; Normal means no attribute, so nothing below applies.
+ *
+ * Only the post text grows: the text blocks directly inside .entry-content
+ * (paragraphs, lists, quotes, tables, code, captions), sized in em of the
+ * post's own text size, so they grow from whatever size the site gives the
+ * post (or the body). Headings keep their sizes. Images, embeds, ad slots and
+ * share buttons are left alone: they are images, iframes or divs, and only
+ * font-size changes. Never zoom — it would scale images and ads too.
+ *
+ * Specificity: ":root[data-text-size=…] .entry-content > p" is (0,3,1), above
+ * theme rules such as "body.single .entry-content p" (0,2,2). That matters
+ * because this prints before the theme's own stylesheets, which win ties.
+ * A site that sizes its post text some other way can use --gpdm-text-scale
+ * in its own rules: it is 1.15 or 1.3 while a larger size is chosen.
+ */
+:root[data-text-size="large"] {
+	--gpdm-text-scale: 1.15;
+}
+
+:root[data-text-size="larger"] {
+	--gpdm-text-scale: 1.3;
+}
+
+:root[data-text-size="large"] .entry-content > :is(p, ul, ol, dl, blockquote, table, pre, figure, details, address),
+:root[data-text-size="larger"] .entry-content > :is(p, ul, ol, dl, blockquote, table, pre, figure, details, address) {
+	font-size: calc(var(--gpdm-text-scale) * 1em);
+}
+
+/* =========================
+   Text size buttons
+   ========================= */
+
+/* Three "A" buttons in a group, next to the dark-mode switch. They take the
+   menu bar's text color (currentColor). Themes paint every button — on
+   GeneratePress an accent background on button, button:hover and
+   button:focus — so each rule carries a class pair to stay above those. */
+.gpdm-text-size {
+	display: inline-flex;
+	align-items: center;
+	gap: 2px;
+	margin: 0 4px 0 10px;
+	line-height: 0;
+	vertical-align: middle;
+}
+
+.gpdm-text-size button.gpdm-ts-btn {
+	box-sizing: border-box;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	min-width: 28px;
+	height: 30px;
+	margin: 0;
+	padding: 0 4px;
+	border: 0;
+	/* The chosen size is underlined in the text color: a shape, not just a
+	   shade, so it reads on any menu-bar color. */
+	border-bottom: 2px solid transparent;
+	border-radius: 4px 4px 0 0;
+	background: none;
+	box-shadow: none;
+	color: inherit;
+	cursor: pointer;
+	line-height: 0;
+	text-transform: none;
+	-webkit-tap-highlight-color: transparent;
+}
+
+.gpdm-text-size button.gpdm-ts-btn[aria-pressed="true"] {
+	border-bottom-color: currentColor;
+}
+
+.gpdm-text-size button.gpdm-ts-btn:hover {
+	background: rgba(128, 128, 128, .2);
+	color: inherit;
+}
+
+/* Keyboard focus gets a ring in the text color; a mouse click leaves none
+   (themes often outline button:focus on click too). The base rule above
+   already outranks the theme's button:focus background. */
+.gpdm-text-size button.gpdm-ts-btn:focus:not(:focus-visible) {
+	outline: none;
+}
+
+.gpdm-text-size button.gpdm-ts-btn:focus-visible {
+	outline: 2px solid currentColor;
+	outline-offset: 2px;
+}
+
+.gpdm-text-size button.gpdm-ts-btn svg {
+	display: block;
+	fill: currentColor;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+	.gpdm-text-size button.gpdm-ts-btn {
+		transition: background-color .15s ease, border-color .15s ease;
+	}
+}

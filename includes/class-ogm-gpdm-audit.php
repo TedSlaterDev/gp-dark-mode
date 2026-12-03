@@ -151,6 +151,10 @@ final class OGM_GPDM_Audit {
 	 * @return array|WP_Error The stored check.
 	 */
 	public static function save_from_json( $json ) {
+		require_once __DIR__ . '/class-ogm-gpdm-ai.php';
+		// A sample cut mid-emoji by an older engine left half a UTF-16 pair,
+		// which json_decode() refuses — losing the whole check (1.14.0).
+		$json = preg_replace( '/\\\\u[dD][89abAB][0-9a-fA-F]{2}(?!\\\\u[dD][c-fC-F][0-9a-fA-F]{2})|(?<!\\\\u[dD][89abAB][0-9a-fA-F]{2})\\\\u[dD][c-fC-F][0-9a-fA-F]{2}/', '\\\\ufffd', (string) $json );
 		$data = json_decode( (string) $json, true );
 		if ( ! is_array( $data ) || empty( $data['pages'] ) || ! is_array( $data['pages'] ) ) {
 			return new WP_Error( 'ogm_gpdm_audit_shape', __( 'The contrast check returned no pages.', 'gp-dark-mode' ) );
@@ -194,7 +198,7 @@ final class OGM_GPDM_Audit {
 					$ratio_field        = self::ratio( $f, 'ratio_field' );
 					$ratio_bg           = self::ratio( $f, 'ratio_bg' );
 					$page['fields'][] = array(
-						'selector'    => self::text( $f['selector'], 200 ),
+						'selector'    => self::text( $f['selector'], 200, true ),
 						'sample'      => self::text( isset( $f['sample'] ) ? $f['sample'] : '', 80 ),
 						'border'      => $border,
 						'field'       => $field,
@@ -218,7 +222,7 @@ final class OGM_GPDM_Audit {
 				}
 				$state             = isset( $f['state'] ) && in_array( $f['state'], array( 'hover', 'focus' ), true ) ? $f['state'] : 'normal';
 				$page['failures'][] = array(
-					'selector'   => self::text( $f['selector'], 200 ),
+					'selector'   => self::text( $f['selector'], 200, true ),
 					'sample'     => self::text( isset( $f['sample'] ) ? $f['sample'] : '', 80 ),
 					'fg'         => $fg,
 					'bg'         => $bg,
@@ -237,7 +241,7 @@ final class OGM_GPDM_Audit {
 					continue;
 				}
 				$page['islands'][] = array(
-					'selector' => self::text( $i['selector'], 200 ),
+					'selector' => self::text( $i['selector'], 200, true ),
 					'bg'       => $bg,
 					'w'        => max( 0, min( 10000, (int) ( isset( $i['w'] ) ? $i['w'] : 0 ) ) ),
 					'h'        => max( 0, min( 100000, (int) ( isset( $i['h'] ) ? $i['h'] : 0 ) ) ),
@@ -256,7 +260,12 @@ final class OGM_GPDM_Audit {
 			'width'   => max( 320, min( 2560, (int) ( isset( $data['width'] ) ? $data['width'] : 1280 ) ) ),
 			'pages'   => $pages,
 		);
-		update_option( self::OPTION, $audit, false );
+		// Checked (1.14.0): a refused write used to show fresh results while
+		// the next review was sent the old measurements, or none.
+		$saved = OGM_GP_Dark_Mode::save_option( self::OPTION, $audit, false );
+		if ( is_wp_error( $saved ) ) {
+			return new WP_Error( 'ogm_gpdm_audit_store_failed', __( 'The contrast check ran, but the database refused to save its results, so the AI review would not see them. Run it again; if it keeps happening, check the site’s database error log.', 'gp-dark-mode' ) );
+		}
 		return $audit;
 	}
 
@@ -523,10 +532,14 @@ final class OGM_GPDM_Audit {
 		return $p;
 	}
 
-	/** Plain text, one line, capped. */
-	private static function text( $value, $max ) {
+	/**
+	 * Plain text, one line, capped. 4-byte characters become entities, or
+	 * CSS escapes in a selector, for utf8mb3 tables (1.14.0).
+	 */
+	private static function text( $value, $max, $is_selector = false ) {
 		$value = sanitize_text_field( is_scalar( $value ) ? (string) $value : '' );
-		return function_exists( 'mb_substr' ) ? mb_substr( $value, 0, $max ) : substr( $value, 0, $max );
+		$value = function_exists( 'mb_substr' ) ? mb_substr( $value, 0, $max ) : substr( $value, 0, $max );
+		return $is_selector ? OGM_GPDM_AI::storable_css( $value ) : OGM_GPDM_AI::storable_text( $value );
 	}
 
 	/** A #rrggbb color or ''. */

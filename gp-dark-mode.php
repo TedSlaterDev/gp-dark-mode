@@ -3,7 +3,7 @@
  * Plugin Name:       Dark Mode for GeneratePress
  * Plugin URI:        https://gpdarkmode.com/
  * Description:       Robust, no-flash, accessible dark mode for the GeneratePress theme — with a menu-bar toggle, a behavior settings page, and a clean light/dark CSS-variable framework.
- * Version:           1.13.1
+ * Version:           1.15.0
  * Requires PHP:      7.4
  * Requires at least: 6.0
  * Author:            Orchard Grove Media, LLC
@@ -17,7 +17,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'OGM_GPDM_VERSION', '1.13.1' );
+define( 'OGM_GPDM_VERSION', '1.15.0' );
 define( 'OGM_GPDM_FILE', __FILE__ );
 define( 'OGM_GPDM_DIR', plugin_dir_path( __FILE__ ) );
 define( 'OGM_GPDM_URL', plugin_dir_url( __FILE__ ) );
@@ -53,6 +53,19 @@ final class OGM_GP_Dark_Mode {
 	/** Admin page slug (Settings → GP Dark Mode). */
 	const PAGE_SLUG = 'ogm-gp-dark-mode';
 
+	/**
+	 * The plugin version this site last ran (1.14.0). Versions before 1.14.0
+	 * didn't record it, so an update from one of them can't tell which.
+	 */
+	const VERSION_KEY = 'ogm_gpdm_version';
+
+	/**
+	 * A pending "what visitors see has changed" notice after an update:
+	 * ['from' => version or '' when unknown, 'items' => change ids]. Shown
+	 * to administrators until dismissed. Unregistered, non-autoloaded.
+	 */
+	const NOTICE_KEY = 'ogm_gpdm_upgrade_notice';
+
 	/** @var OGM_GP_Dark_Mode|null */
 	private static $instance = null;
 
@@ -78,8 +91,10 @@ final class OGM_GP_Dark_Mode {
 		// Front end.
 		add_action( 'wp_head', array( $this, 'print_head_script' ), 0 );
 		add_action( 'wp_enqueue_scripts', array( $this, 'enqueue_front_assets' ), 20 );
+		add_action( 'generate_menu_bar_items', array( $this, 'render_menu_bar_text_size' ), 19 ); // Just before the toggle.
 		add_action( 'generate_menu_bar_items', array( $this, 'render_menu_bar_toggle' ), 20 );
 		add_shortcode( 'gp_dark_mode_toggle', array( $this, 'shortcode_toggle' ) );
+		add_shortcode( 'gp_text_size', array( $this, 'shortcode_text_size' ) );
 		add_action( 'init', array( $this, 'register_blocks' ) );
 
 		// Admin.
@@ -87,6 +102,9 @@ final class OGM_GP_Dark_Mode {
 		add_action( 'admin_init', array( $this, 'register_settings' ) );
 		add_action( 'admin_enqueue_scripts', array( $this, 'enqueue_admin_assets' ) );
 		add_action( 'admin_notices', array( $this, 'maybe_generatepress_notice' ) );
+		add_action( 'admin_notices', array( $this, 'maybe_upgrade_notice' ) );
+		add_action( 'admin_post_ogm_gpdm_keep_accent_nav', array( $this, 'handle_keep_accent_nav' ) );
+		add_action( 'admin_post_ogm_gpdm_dismiss_upgrade', array( $this, 'handle_dismiss_upgrade' ) );
 		add_action( 'admin_post_ogm_gpdm_bundle', array( $this, 'handle_bundle_download' ) );
 		add_action( 'admin_post_ogm_gpdm_export', array( $this, 'handle_export' ) );
 		add_action( 'wp_ajax_ogm_gpdm_import_preview', array( $this, 'handle_import_preview' ) );
@@ -134,6 +152,10 @@ final class OGM_GP_Dark_Mode {
 				}
 			}
 			add_option( self::OPT_KEY, $defaults );
+			// A fresh install: nothing changed for visitors, so no upgrade
+			// notice. Reactivating an existing install leaves the version
+			// alone, and the next request notices any update in between.
+			update_option( self::VERSION_KEY, OGM_GPDM_VERSION );
 		}
 	}
 
@@ -288,6 +310,13 @@ final class OGM_GP_Dark_Mode {
 	public function maybe_upgrade() {
 		$opts = get_option( self::OPT_KEY, false );
 		if ( ! is_array( $opts ) ) {
+			// No settings row: the plugin is new here (a sub-site of a network
+			// activation, say) and nothing was set up that could look
+			// different now. Record the version quietly, so the first save
+			// doesn't read as an update from an unknown version (1.14.0).
+			if ( OGM_GPDM_VERSION !== get_option( self::VERSION_KEY, '' ) ) {
+				update_option( self::VERSION_KEY, OGM_GPDM_VERSION );
+			}
 			return;
 		}
 		$changed = false;
@@ -339,6 +368,207 @@ final class OGM_GP_Dark_Mode {
 			update_option( self::OPT_KEY, $opts );
 			$this->settings = null; // Drop any cached parse.
 		}
+
+		$this->note_version();
+	}
+
+	/**
+	 * Record the running version, and after an update queue a notice of what
+	 * visitors now see differently (1.14.0). Settings never change here:
+	 * a site updated from before 1.14.0 can't tell which version it ran, and
+	 * flipping a setting on a guess would undo an owner's choice.
+	 */
+	private function note_version() {
+		$stored = get_option( self::VERSION_KEY, '' );
+		$stored = is_string( $stored ) ? $stored : '';
+		if ( OGM_GPDM_VERSION === $stored ) {
+			return;
+		}
+		if ( '' === $stored || version_compare( $stored, OGM_GPDM_VERSION, '<' ) ) {
+			$crossed = array();
+			foreach ( self::visible_changes() as $id => $change ) {
+				$after_stored = '' === $stored || version_compare( $change['version'], $stored, '>' );
+				if ( $after_stored && version_compare( $change['version'], OGM_GPDM_VERSION, '<=' ) ) {
+					$crossed[] = $id;
+				}
+			}
+			if ( ! empty( $crossed ) ) {
+				// An earlier notice still showing keeps its (older) starting point.
+				$pending = get_option( self::NOTICE_KEY, null );
+				$from    = $stored;
+				if ( is_array( $pending ) && isset( $pending['items'] ) && is_array( $pending['items'] ) ) {
+					$crossed = array_values( array_unique( array_merge( $pending['items'], $crossed ) ) );
+					$from    = isset( $pending['from'] ) ? (string) $pending['from'] : $stored;
+				}
+				update_option(
+					self::NOTICE_KEY,
+					array(
+						'from'  => $from,
+						'items' => $crossed,
+					),
+					false
+				);
+			}
+		}
+		update_option( self::VERSION_KEY, OGM_GPDM_VERSION );
+	}
+
+	/**
+	 * What visitors see differently in dark mode, by the release that changed
+	 * it, oldest first (1.14.0; covers 1.7.0 onwards). A release that changes
+	 * the printed CSS adds its entry here — the golden-output test in
+	 * tests/smoke.php fails until the fixture is updated, as a reminder.
+	 * 'applies' names the condition for this site (see change_applies());
+	 * 'action' names a one-click way back, when there is one.
+	 *
+	 * @return array<string,array{version:string,text:string,hint:string,applies:string,action:string}>
+	 */
+	public static function visible_changes() {
+		return array(
+			'menu'         => array(
+				'version' => '1.11.0',
+				'text'    => __( 'The menu bar is no longer filled with your accent color in dark mode, and the white lines above and below it and its dropdowns are gone. A light menu bar turns dark; one that’s already dark or brand-colored keeps its color.', 'gp-dark-mode' ),
+				'hint'    => '',
+				'applies' => 'plain-menu',
+				'action'  => 'accent_nav',
+			),
+			'surfaces'     => array(
+				'version' => '1.11.0',
+				'text'    => __( 'GeneratePress areas that are light in Customize → Colors (the header, top bar, content boxes, comments, archive title, footer widgets and footer bar) turn dark in dark mode, unless they’re already dark or brand-colored. Hovered titles, post meta and footer links turn light instead of taking their light-mode hover color.', 'gp-dark-mode' ),
+				'hint'    => __( 'To keep one of these areas as it was, add a rule on the Manual tab.', 'gp-dark-mode' ),
+				'applies' => 'gp-chrome',
+				'action'  => '',
+			),
+			'theme-accent' => array(
+				'version' => '1.12.1',
+				'text'    => __( 'Your theme’s accent color applies again in light mode: the plugin no longer overrides it.', 'gp-dark-mode' ),
+				'hint'    => '',
+				'applies' => 'not-gp',
+				'action'  => '',
+			),
+			'fields'       => array(
+				'version' => '1.12.2',
+				'text'    => __( 'Text fields, text areas and dropdowns have a visible grey border in dark mode, including (since 1.13.1) those in the header, footer and widget areas.', 'gp-dark-mode' ),
+				/* translators: %s: CSS variable name. */
+				'hint'    => sprintf( __( 'To pick the border color, set %s on the Manual tab.', 'gp-dark-mode' ), '--field-border' ),
+				'applies' => 'always',
+				'action'  => '',
+			),
+		);
+	}
+
+	/** Whether a visible change reaches this site's visitors with its current settings. */
+	private function change_applies( $condition, array $s ) {
+		$gp_chrome = ! empty( $s['modules']['gp-chrome'] );
+		switch ( $condition ) {
+			case 'plain-menu':
+				return $gp_chrome && empty( $s['accent_nav'] );
+			case 'gp-chrome':
+				return $gp_chrome && $this->is_generatepress();
+			case 'not-gp':
+				return ! $this->is_generatepress();
+			default:
+				return true;
+		}
+	}
+
+	/** Administrators see the update notice on the Dashboard, Plugins and this plugin's screen. */
+	public function maybe_upgrade_notice() {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			return;
+		}
+		$screen = function_exists( 'get_current_screen' ) ? get_current_screen() : null;
+		if ( ! $screen || ! in_array( $screen->id, array( 'dashboard', 'plugins', 'settings_page_' . self::PAGE_SLUG ), true ) ) {
+			return;
+		}
+		echo $this->upgrade_notice_html(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- built from escaped parts.
+	}
+
+	/** The pending update notice as HTML ('' when there's nothing to show). */
+	public function upgrade_notice_html() {
+		$notice = get_option( self::NOTICE_KEY, null );
+		if ( ! is_array( $notice ) || empty( $notice['items'] ) || ! is_array( $notice['items'] ) ) {
+			return '';
+		}
+		$s       = $this->settings();
+		$changes = self::visible_changes();
+		$rows    = '';
+		foreach ( $notice['items'] as $id ) {
+			if ( ! isset( $changes[ $id ] ) || ! $this->change_applies( $changes[ $id ]['applies'], $s ) ) {
+				continue;
+			}
+			$c    = $changes[ $id ];
+			/* translators: %s: plugin version. */
+			$row  = '<li><strong>' . esc_html( sprintf( __( '%s:', 'gp-dark-mode' ), $c['version'] ) ) . '</strong> ' . esc_html( $c['text'] );
+			$row .= '' !== $c['hint'] ? ' ' . esc_html( $c['hint'] ) : '';
+			if ( 'accent_nav' === $c['action'] ) {
+				$keep = wp_nonce_url( admin_url( 'admin-post.php?action=ogm_gpdm_keep_accent_nav' ), 'ogm_gpdm_keep_accent_nav' );
+				$row .= ' <a class="button button-small" href="' . esc_url( $keep ) . '">' . esc_html__( 'Keep the accent-colored menu', 'gp-dark-mode' ) . '</a>';
+			}
+			$rows .= $row . '</li>';
+		}
+		if ( '' === $rows ) {
+			return '';
+		}
+
+		$from  = isset( $notice['from'] ) ? (string) $notice['from'] : '';
+		$intro = '' === $from
+			/* translators: %s: plugin version. */
+			? sprintf( __( 'GP Dark Mode is now %s. Versions before 1.14.0 didn’t record which version was installed, so it can’t tell what this site ran before. If it was older than the version on a line below, visitors now see that change in dark mode:', 'gp-dark-mode' ), OGM_GPDM_VERSION )
+			/* translators: 1: earlier version, 2: current version. */
+			: sprintf( __( 'GP Dark Mode was updated from %1$s to %2$s. Visitors now see these changes in dark mode:', 'gp-dark-mode' ), $from, OGM_GPDM_VERSION );
+		$dismiss = wp_nonce_url( admin_url( 'admin-post.php?action=ogm_gpdm_dismiss_upgrade' ), 'ogm_gpdm_dismiss_upgrade' );
+
+		return '<div class="notice notice-info ogm-gpdm-upgrade-notice">'
+			. '<p><strong>' . esc_html__( 'Dark mode looks different after this update.', 'gp-dark-mode' ) . '</strong> ' . esc_html( $intro ) . '</p>'
+			. '<ul style="list-style:disc;margin-left:1.5em">' . $rows . '</ul>'
+			. '<p>' . esc_html__( 'None of your settings were changed. If the site uses a page cache, purge it so every page gets the same stylesheet.', 'gp-dark-mode' )
+			. ' <a href="' . esc_url( $dismiss ) . '">' . esc_html__( 'Dismiss this notice', 'gp-dark-mode' ) . '</a></p>'
+			. '</div>';
+	}
+
+	/** The update notice's "Keep the accent-colored menu" button: turns Dark nav accent on. */
+	public function handle_keep_accent_nav() {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( esc_html__( 'Insufficient permissions.', 'gp-dark-mode' ) );
+		}
+		check_admin_referer( 'ogm_gpdm_keep_accent_nav' );
+
+		$row               = get_option( self::OPT_KEY, array() );
+		$row               = is_array( $row ) ? $row : array();
+		$row['accent_nav'] = 1;
+		$saved             = $this->write_settings( $row );
+		if ( ! is_wp_error( $saved ) ) {
+			self::drop_notice_item( 'menu' );
+		}
+		$this->redirect_with_ai_code( is_wp_error( $saved ) ? 'save-failed' : 'accent-kept', 'settings' );
+	}
+
+	/** Dismiss the update notice. */
+	public function handle_dismiss_upgrade() {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( esc_html__( 'Insufficient permissions.', 'gp-dark-mode' ) );
+		}
+		check_admin_referer( 'ogm_gpdm_dismiss_upgrade' );
+		delete_option( self::NOTICE_KEY );
+
+		$back = wp_get_referer();
+		wp_safe_redirect( $back ? $back : admin_url( 'options-general.php?page=' . self::PAGE_SLUG ) );
+		exit;
+	}
+
+	/** Take one line off the update notice (its change was undone). */
+	private static function drop_notice_item( $id ) {
+		$notice = get_option( self::NOTICE_KEY, null );
+		if ( ! is_array( $notice ) || empty( $notice['items'] ) || ! is_array( $notice['items'] ) ) {
+			return;
+		}
+		$notice['items'] = array_values( array_diff( $notice['items'], array( $id ) ) );
+		if ( empty( $notice['items'] ) ) {
+			delete_option( self::NOTICE_KEY );
+		} else {
+			update_option( self::NOTICE_KEY, $notice, false );
+		}
 	}
 
 	/* ---------------------------------------------------------------------
@@ -351,6 +581,7 @@ final class OGM_GP_Dark_Mode {
 			'default_theme'       => 'light', // 'light' | 'dark'.
 			'respect_system'      => 0,        // Follow prefers-color-scheme for first-time visitors.
 			'show_toggle'         => 1,        // Render the menu-bar toggle.
+			'text_size'           => 0,        // Reader text size buttons (1.15.0; opt-in).
 			'enable_custom_css'   => 1,        // Output the Manual CSS (Layer 4b) on the front end.
 			'enable_ai_css'       => 1,        // Output the AI stylesheet (Layer 4a) on the front end.
 			'accent_nav'          => 0,        // Recolor the dark-mode nav with the accent.
@@ -393,6 +624,52 @@ final class OGM_GP_Dark_Mode {
 	/** Forget the per-request settings cache (after writing the option directly, e.g. an import). */
 	public function flush_settings_cache() {
 		$this->settings = null;
+	}
+
+	/**
+	 * Write one of the plugin's options and confirm it landed (1.14.0).
+	 *
+	 * update_option() returns false both for "unchanged" and for a write the
+	 * database refused — a utf8mb3 table refuses a whole value that holds one
+	 * 4-byte character, such as an emoji — so the value is read back instead.
+	 * Callers turn 4-byte characters into escapes first (OGM_GPDM_AI::
+	 * storable_css() / storable_text()); this catches whatever else goes wrong,
+	 * so the screen never says "saved" when nothing was.
+	 *
+	 * @param string    $key      Option name.
+	 * @param mixed     $value    Value to store.
+	 * @param bool|null $autoload As for update_option().
+	 * @return true|WP_Error
+	 */
+	public static function save_option( $key, $value, $autoload = null ) {
+		update_option( $key, $value, $autoload );
+		if ( get_option( $key ) === $value ) {
+			return true;
+		}
+		return new WP_Error( 'ogm_gpdm_write_failed', __( 'The database refused to save the change, so nothing changed. If it keeps happening, check the site’s database error log.', 'gp-dark-mode' ) );
+	}
+
+	/**
+	 * Store a finished settings row as it is: the registered sanitizer treats
+	 * every write to OPT_KEY as raw form input, and a second pass would read
+	 * a key field just cleared to '' as "keep the stored key" (1.13.3), so it
+	 * is detached for this one write. Checked like save_option().
+	 *
+	 * @return true|WP_Error
+	 */
+	public function write_settings( array $row ) {
+		$filter   = 'sanitize_option_' . self::OPT_KEY;
+		$callback = array( $this, 'sanitize_settings' );
+		$priority = has_filter( $filter, $callback );
+		if ( false !== $priority ) {
+			remove_filter( $filter, $callback, $priority );
+		}
+		$saved = self::save_option( self::OPT_KEY, $row );
+		if ( false !== $priority ) {
+			add_filter( $filter, $callback, $priority );
+		}
+		$this->settings = null;
+		return $saved;
 	}
 
 	/** Single setting value. */
@@ -447,6 +724,8 @@ final class OGM_GP_Dark_Mode {
 
 	/** Sanitize the settings array on save. */
 	public function sanitize_settings( $input ) {
+		require_once OGM_GPDM_DIR . 'includes/class-ogm-gpdm-ai.php';
+		require_once OGM_GPDM_DIR . 'includes/class-ogm-gpdm-css.php';
 		$d   = self::defaults();
 		$in  = is_array( $input ) ? $input : array();
 		$out = array();
@@ -456,7 +735,8 @@ final class OGM_GP_Dark_Mode {
 
 		$out['respect_system']    = empty( $in['respect_system'] ) ? 0 : 1;
 		$out['show_toggle']       = empty( $in['show_toggle'] ) ? 0 : 1;
-		$out['enable_custom_css'] = empty( $in['enable_custom_css'] ) ? 0 : 1;
+		$out['text_size']         = empty( $in['text_size'] ) ? 0 : 1;
+		$out['enable_custom_css']= empty( $in['enable_custom_css'] ) ? 0 : 1;
 		$out['enable_ai_css']     = empty( $in['enable_ai_css'] ) ? 0 : 1;
 		$out['accent_nav']        = empty( $in['accent_nav'] ) ? 0 : 1;
 		$out['enable_generated']  = empty( $in['enable_generated'] ) ? 0 : 1;
@@ -468,7 +748,15 @@ final class OGM_GP_Dark_Mode {
 
 		$provider           = isset( $in['ai_provider'] ) ? sanitize_key( (string) $in['ai_provider'] ) : $d['ai_provider'];
 		$out['ai_provider'] = in_array( $provider, array( 'anthropic', 'openai' ), true ) ? $provider : $d['ai_provider'];
-		$out['ai_model']    = isset( $in['ai_model'] ) ? sanitize_text_field( (string) $in['ai_model'] ) : '';
+		$out['ai_model']    = isset( $in['ai_model'] ) ? OGM_GPDM_AI::storable_text( sanitize_text_field( (string) $in['ai_model'] ) ) : '';
+		// A model id that plainly belongs to the other provider (the form once
+		// kept it across a provider switch) falls back to the provider default
+		// rather than failing every review with "model does not exist" (1.13.3).
+		$is_claude = 0 === strpos( strtolower( $out['ai_model'] ), 'claude-' );
+		$is_openai = (bool) preg_match( '~^(?:gpt-|chatgpt-|o\d)~i', $out['ai_model'] );
+		if ( ( 'openai' === $out['ai_provider'] && $is_claude ) || ( 'anthropic' === $out['ai_provider'] && $is_openai ) ) {
+			$out['ai_model'] = '';
+		}
 		$effort             = isset( $in['ai_effort'] ) ? sanitize_key( (string) $in['ai_effort'] ) : '';
 		$out['ai_effort']   = in_array( $effort, array( 'low', 'medium', 'high', 'max' ), true ) ? $effort : '';
 		$mode               = isset( $in['ai_mode'] ) ? sanitize_key( (string) $in['ai_mode'] ) : '';
@@ -481,7 +769,11 @@ final class OGM_GP_Dark_Mode {
 		// (this callback also runs on the plugin's own update_option calls).
 		if ( array_key_exists( 'ai_instructions', $in ) ) {
 			$instructions = sanitize_textarea_field( (string) $in['ai_instructions'] );
-			update_option( 'ogm_gpdm_ai_instructions', function_exists( 'mb_substr' ) ? mb_substr( $instructions, 0, 4000 ) : substr( $instructions, 0, 4000 ), false );
+			$instructions = function_exists( 'mb_substr' ) ? mb_substr( $instructions, 0, 4000 ) : substr( $instructions, 0, 4000 );
+			$saved        = self::save_option( 'ogm_gpdm_ai_instructions', OGM_GPDM_AI::storable_text( $instructions ), false );
+			if ( is_wp_error( $saved ) ) {
+				self::settings_notice( 'ogm_gpdm_instructions_failed', __( 'The review instructions couldn’t be saved, so the previous ones are still in place.', 'gp-dark-mode' ) . ' ' . $saved->get_error_message(), 'error' );
+			}
 		}
 
 		// Per-provider key fields. Each renders the mask when a key is saved;
@@ -509,7 +801,16 @@ final class OGM_GP_Dark_Mode {
 		// actually posted. When neither input nor store has the key, leave
 		// it ABSENT so the fallback stays alive on fresh installs.
 		if ( isset( $in['custom_css'] ) ) {
-			$out['custom_css'] = self::sanitize_css( $in['custom_css'] );
+			// 4-byte characters become CSS escapes, which mean the same: one
+			// emoji made a utf8mb3 table refuse the whole settings row while
+			// options.php still said "Settings saved" (1.14.0).
+			$out['custom_css'] = OGM_GPDM_AI::storable_css( self::sanitize_css( $in['custom_css'] ) );
+			// Saved even when unbalanced — the front end closes it off at its
+			// end, so nothing after it is affected — with a warning (1.14.0).
+			$issue = OGM_GPDM_CSS::balance( $out['custom_css'] )['issue'];
+			if ( null !== $issue ) {
+				self::settings_notice( 'ogm_gpdm_manual_unbalanced', __( 'Settings saved, but your Manual CSS has a problem:', 'gp-dark-mode' ) . ' ' . self::balance_message( $issue, __( 'Visitors get it closed off where the Manual CSS ends, so the rest of the site’s styles are safe, but rules near it may not apply as you meant.', 'gp-dark-mode' ) ) . ' ' . __( 'Fix it on the Manual tab and save again.', 'gp-dark-mode' ), 'warning' );
+			}
 		} elseif ( is_array( $current ) && array_key_exists( 'custom_css', $current ) && is_string( $current['custom_css'] ) ) {
 			$out['custom_css'] = $current['custom_css'];
 		}
@@ -532,8 +833,103 @@ final class OGM_GP_Dark_Mode {
 		// only be closed by a contiguous "</style"/"</script", so stripping those
 		// sequences (case-insensitive) blocks any breakout while leaving real CSS
 		// — comments, content strings, child combinators (>), [attr] — intact.
-		$css = str_ireplace( array( '</style', '<style', '</script', '<script' ), '', $css );
+		// Repeat until nothing changes: one pass reassembles a nested tag —
+		// "</</stylestyle>" loses its inner "</style" and becomes "</style>".
+		do {
+			$before = $css;
+			$css    = str_ireplace( array( '</style', '<style', '</script', '<script' ), '', $css );
+		} while ( $css !== $before );
 		return trim( $css );
+	}
+
+	/**
+	 * Last line of defense on the exact string that gets printed: escape the
+	 * "<" of any "</style" or "</script" as the CSS escape "\3c ", which reads
+	 * the same inside a CSS string and can't close the element. Runs after the
+	 * minifier, which can create one by removing a comment ("</sty/ ** /le>").
+	 */
+	public static function escape_style_breakout( $css ) {
+		$out = preg_replace_callback(
+			'~<(?=/\s*(?:style|script))~i',
+			function () {
+				return '\\3c '; // A backslash, then 3c and the space that ends the escape.
+			},
+			(string) $css
+		);
+		// On a PCRE failure fall back to the plain-text replacement: never
+		// print the unescaped string.
+		return null === $out ? str_ireplace( array( '</style', '</script' ), array( '\\3c /style', '\\3c /script' ), (string) $css ) : $out;
+	}
+
+	/**
+	 * A notice for the settings screen after options.php saves (once per
+	 * code: WordPress can run the sanitizer twice on one save). Outside a
+	 * settings save — an import, say — it is simply never shown.
+	 */
+	private static function settings_notice( $code, $message, $type ) {
+		if ( ! function_exists( 'add_settings_error' ) ) {
+			return;
+		}
+		foreach ( function_exists( 'get_settings_errors' ) ? get_settings_errors( self::OPT_KEY ) : array() as $error ) {
+			if ( isset( $error['code'] ) && $code === $error['code'] ) {
+				return;
+			}
+		}
+		add_settings_error( self::OPT_KEY, $code, $message, $type );
+	}
+
+	/**
+	 * What OGM_GPDM_CSS::balance() found, in words (1.14.0), followed by
+	 * $contained — what the front end does about it — unless the problem is
+	 * a stray '}', which needs no closing off but hides the rule after it.
+	 *
+	 * @param array  $issue     ['what' => …, 'line' => …].
+	 * @param string $contained Sentence for problems the front end closes off.
+	 */
+	public static function balance_message( array $issue, $contained = '' ) {
+		$line     = isset( $issue['line'] ) ? (int) $issue['line'] : 1;
+		$messages = array(
+			/* translators: %d: line number. */
+			'comment'  => __( 'the comment that starts on line %d is never closed with */.', 'gp-dark-mode' ),
+			/* translators: %d: line number. */
+			'string'   => __( 'the quoted text that starts on line %d has no closing quote.', 'gp-dark-mode' ),
+			/* translators: %d: line number. */
+			'url'      => __( 'the url( on line %d has no closing ).', 'gp-dark-mode' ),
+			/* translators: %d: line number. */
+			'block'    => __( 'the { on line %d has no matching }.', 'gp-dark-mode' ),
+			/* translators: %d: line number. */
+			'paren'    => __( 'the ( on line %d has no matching ).', 'gp-dark-mode' ),
+			/* translators: %d: line number. */
+			'bracket'  => __( 'the [ on line %d has no matching ].', 'gp-dark-mode' ),
+			/* translators: %d: line number. */
+			'selector' => __( 'it ends with a selector on line %d that has no { } after it.', 'gp-dark-mode' ),
+			/* translators: %d: line number. */
+			'at-rule'  => __( 'the @ rule on line %d never ends (no ; or { } after it).', 'gp-dark-mode' ),
+			/* translators: %d: line number. */
+			'stray'    => __( 'the } on line %d has no { before it, so the rule after it is ignored.', 'gp-dark-mode' ),
+			/* translators: %d: line number. */
+			'stray-semi' => __( 'the ; on line %d is outside any rule, so the rule after it is ignored.', 'gp-dark-mode' ),
+		);
+		$what = isset( $issue['what'], $messages[ $issue['what'] ] ) ? $issue['what'] : 'block';
+		$text = sprintf( $messages[ $what ], $line );
+		return ( 0 !== strpos( $what, 'stray' ) && '' !== $contained ) ? $text . ' ' . $contained : $text;
+	}
+
+	/**
+	 * An inline warning for a stored stylesheet layer that leaves something
+	 * open ('' when it's fine).
+	 *
+	 * @param string $css       The layer as stored.
+	 * @param string $lead      "This stylesheet has a problem:" in the layer's words.
+	 * @param string $contained What happens to visitors, for problems the front end closes off.
+	 */
+	private static function balance_note_html( $css, $lead, $contained ) {
+		require_once OGM_GPDM_DIR . 'includes/class-ogm-gpdm-css.php';
+		$issue = OGM_GPDM_CSS::balance( $css )['issue'];
+		if ( null === $issue ) {
+			return '';
+		}
+		return '<div class="notice notice-warning inline ogm-gpdm-balance-note"><p>' . esc_html( $lead . ' ' . self::balance_message( $issue, $contained ) ) . '</p></div>';
 	}
 
 	/* ---------------------------------------------------------------------
@@ -596,6 +992,15 @@ final class OGM_GP_Dark_Mode {
   d.setAttribute('data-theme', theme);
 
   if (cfg.accentNav) { d.classList.add('gpdm-accent-nav'); }
+<?php if ( $this->get( 'text_size' ) ) : ?>
+
+  // The reader's text size (1.15.0): set before first paint so the post
+  // never re-flows. Normal is no attribute at all.
+  var size = null;
+  try { size = localStorage.getItem('text-size'); } catch (e) {}
+  if (size !== 'large' && size !== 'larger') { size = getCookie('text-size'); }
+  if (size === 'large' || size === 'larger') { d.setAttribute('data-text-size', size); }
+<?php endif; ?>
 
   // Lift the transition-suppressing class once after first paint. Owned here
   // (not in the toggle script) so it still clears when the toggle is hidden.
@@ -620,42 +1025,39 @@ final class OGM_GP_Dark_Mode {
 	 * (site residue, editable) — later layers override earlier ones.
 	 */
 	public function enqueue_front_assets() {
-		$extra = '';
+		// Each layer: [ css, whether it is site-written ]. The framework and
+		// the modules ship with the plugin and are tested balanced; the
+		// generated palette, the AI stylesheet and the Manual CSS come from
+		// the database (and imports), so each is closed off at its end.
+		$layers = array();
+
+		// Reader text size (1.15.0, opt-in): shipped and tested balanced, like
+		// the framework it follows. Its selectors outrank theme rules on their
+		// own, so its place among the layers doesn't matter.
+		if ( $this->get( 'text_size' ) ) {
+			$layers[] = array( self::text_size_css(), false );
+		}
 
 		// Layer 2: generated palette (opt-in).
 		if ( $this->get( 'enable_generated' ) ) {
-			$generated = self::sanitize_css( $this->generated_css() );
-			if ( '' !== $generated ) {
-				$extra .= "\n" . $generated;
-			}
+			$layers[] = array( self::sanitize_css( $this->generated_css() ), true );
 		}
 
 		// Layer 3: enabled integration modules.
-		$modules = $this->modules_css();
-		if ( '' !== $modules ) {
-			$extra .= "\n" . $modules;
-		}
+		$layers[] = array( $this->modules_css(), false );
 
 		// Layer 4a: the AI stylesheet (machine-owned).
 		if ( $this->get( 'enable_ai_css' ) ) {
 			require_once OGM_GPDM_DIR . 'includes/class-ogm-gpdm-ai.php';
-			$ai_css = self::sanitize_css( OGM_GPDM_AI::ai_css() );
-			if ( '' !== $ai_css ) {
-				$extra .= "\n" . $ai_css;
-			}
+			$layers[] = array( self::sanitize_css( OGM_GPDM_AI::ai_css() ), true );
 		}
 
 		// Layer 4b: Manual CSS (the owner's editable field) prints last, so
 		// it overrides everything. Sanitize on output too, so a stale stored
 		// value can never emit a stray </style.
 		if ( $this->get( 'enable_custom_css' ) ) {
-			$additional = self::sanitize_css( $this->custom_css() );
-			if ( '' !== $additional ) {
-				$extra .= "\n" . $additional;
-			}
+			$layers[] = array( self::sanitize_css( $this->custom_css() ), true );
 		}
-
-		$css = self::framework_css() . $extra;
 
 		// Print-time minification (comments + whitespace only; the rule set is
 		// unchanged — tests/coverage.php proves it). Bypassed under
@@ -663,10 +1065,27 @@ final class OGM_GP_Dark_Mode {
 		// debugging a site.
 		require_once OGM_GPDM_DIR . 'includes/class-ogm-gpdm-css.php';
 		$minify = apply_filters( 'ogm_gpdm_minify_css', ! ( defined( 'SCRIPT_DEBUG' ) && SCRIPT_DEBUG ) );
-		if ( $minify ) {
-			$css   = OGM_GPDM_CSS::minify( $css );
-			$extra = OGM_GPDM_CSS::minify( $extra );
+
+		// Every layer prints into ONE <style> element, and GeneratePress adds
+		// its own dynamic CSS (Global Colors, typography) to the same element
+		// after it. A site-written layer that leaves a comment, string, block
+		// or selector open would carry on into everything after it — in
+		// light mode too — so it is closed off where it ends (1.14.0). This
+		// runs on the minified text: exactly what the browser will read.
+		$parts = array();
+		foreach ( $layers as $layer ) {
+			$text = $minify ? OGM_GPDM_CSS::minify( $layer[0] ) : $layer[0];
+			if ( $layer[1] ) {
+				$text = OGM_GPDM_CSS::close_open( $text );
+			}
+			if ( '' !== trim( $text ) ) {
+				$parts[] = $text;
+			}
 		}
+		$extra = implode( "\n", $parts );
+		$css   = ( $minify ? OGM_GPDM_CSS::minify( self::framework_css() ) : self::framework_css() ) . ( '' !== $extra ? "\n" . $extra : '' );
+		$css   = self::escape_style_breakout( $css );
+		$extra = self::escape_style_breakout( $extra );
 
 		if ( wp_style_is( 'generate-style', 'enqueued' ) ) {
 			// Same cascade slot as the original child-theme implementation:
@@ -696,8 +1115,8 @@ final class OGM_GP_Dark_Mode {
 			}
 		}
 
-		// Register always so the shortcode can enqueue it by handle; enqueue here
-		// for the menu-bar toggle when it's enabled.
+		// Register always so the shortcodes can enqueue it by handle; enqueue
+		// here for the menu-bar toggle and text size buttons when they show.
 		wp_register_script(
 			'gp-dark-mode-toggle',
 			OGM_GPDM_URL . 'assets/js/dark-mode-toggle.js',
@@ -705,9 +1124,39 @@ final class OGM_GP_Dark_Mode {
 			OGM_GPDM_VERSION,
 			true
 		);
-		if ( $this->get( 'show_toggle' ) ) {
+		if ( $this->get( 'show_toggle' ) || $this->show_text_size_here() ) {
 			wp_enqueue_script( 'gp-dark-mode-toggle' );
 		}
+	}
+
+	/** Contents of the reader text size stylesheet (1.15.0; printed only when the setting is on). */
+	public static function text_size_css() {
+		static $css = null;
+		if ( null === $css ) {
+			$file = OGM_GPDM_DIR . 'assets/css/text-size.css';
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- reading a bundled plugin asset.
+			$css = is_readable( $file ) ? (string) file_get_contents( $file ) : '';
+		}
+		return $css;
+	}
+
+	/**
+	 * Whether this page shows the text size buttons in the menu bar: posts,
+	 * pages and other single views, except the front page (usually built
+	 * from blocks with little running text). Filterable per page.
+	 */
+	public function show_text_size_here() {
+		if ( ! $this->get( 'text_size' ) ) {
+			return false;
+		}
+		$show = function_exists( 'is_singular' ) && is_singular() && ! ( function_exists( 'is_front_page' ) && is_front_page() );
+		/**
+		 * Filter whether the menu bar shows the text size buttons on this page.
+		 *
+		 * @param bool             $show   Default: a single post or page that isn't the front page.
+		 * @param OGM_GP_Dark_Mode $plugin Plugin instance.
+		 */
+		return (bool) apply_filters( 'ogm_gpdm_show_text_size', $show, $this );
 	}
 
 	/**
@@ -767,8 +1216,15 @@ final class OGM_GP_Dark_Mode {
 
 	/** [gp_dark_mode_toggle] — a placement fallback when the menu bar isn't used. */
 	public function shortcode_toggle( $atts = array() ) {
-		// The button needs its behavior script. It's registered in
-		// enqueue_front_assets(); register defensively in case that didn't run.
+		$this->enqueue_toggle_script();
+		return $this->toggle_markup();
+	}
+
+	/**
+	 * The buttons need their behavior script. It's registered in
+	 * enqueue_front_assets(); register defensively in case that didn't run.
+	 */
+	private function enqueue_toggle_script() {
 		if ( ! wp_script_is( 'gp-dark-mode-toggle', 'registered' ) && ! wp_script_is( 'gp-dark-mode-toggle', 'enqueued' ) ) {
 			wp_register_script(
 				'gp-dark-mode-toggle',
@@ -781,12 +1237,66 @@ final class OGM_GP_Dark_Mode {
 		wp_enqueue_script( 'gp-dark-mode-toggle' );
 
 		// If the footer scripts already printed (shortcode rendered very late),
-		// enqueueing is too late — emit it inline now so the button works.
+		// enqueueing is too late — emit it inline now so the buttons work.
 		if ( did_action( 'wp_print_footer_scripts' ) && ! wp_script_is( 'gp-dark-mode-toggle', 'done' ) ) {
 			wp_print_scripts( 'gp-dark-mode-toggle' );
 		}
+	}
 
-		return $this->toggle_markup();
+	/**
+	 * The reader text size buttons (1.15.0): Normal, Large and Larger as
+	 * toggle buttons in a labelled group. Each shows an inline-SVG "A" at
+	 * its own size — never a site font (invariant 9). Normal starts pressed;
+	 * the toggle script presses the reader's saved size on load. No ids:
+	 * GeneratePress renders the menu bar twice.
+	 */
+	public function text_size_markup() {
+		$sizes = array(
+			'normal' => array( __( 'Normal text', 'gp-dark-mode' ), 12 ),
+			'large'  => array( __( 'Large text', 'gp-dark-mode' ), 15 ),
+			'larger' => array( __( 'Larger text', 'gp-dark-mode' ), 18 ),
+		);
+		// A bold "A" with its counter cut out (even-odd fill).
+		$glyph = '<path fill-rule="evenodd" d="M6.6 1.5H9.4L14.5 14.5H12L10.8 11.3H5.2L4 14.5H1.5ZM6 9.2H10L8 4Z"/>';
+
+		$html = '<span class="gpdm-text-size" role="group" aria-label="' . esc_attr__( 'Text size', 'gp-dark-mode' ) . '">';
+		foreach ( $sizes as $size => $info ) {
+			$px    = (string) (int) $info[1];
+			$html .= '<button type="button" class="gpdm-ts-btn" data-gpdm-size="' . esc_attr( $size ) . '"';
+			$html .= ' aria-pressed="' . ( 'normal' === $size ? 'true' : 'false' ) . '" aria-label="' . esc_attr( $info[0] ) . '">';
+			$html .= '<svg viewBox="0 0 16 16" width="' . $px . '" height="' . $px . '" fill="currentColor" aria-hidden="true" focusable="false">' . $glyph . '</svg>';
+			$html .= '</button>';
+		}
+		$html .= '</span>';
+
+		/**
+		 * Filter the text size buttons markup.
+		 *
+		 * @param string           $html   Group HTML.
+		 * @param OGM_GP_Dark_Mode $plugin Plugin instance.
+		 */
+		return apply_filters( 'ogm_gpdm_text_size_markup', $html, $this );
+	}
+
+	/** Render the text size buttons in the GeneratePress menu bar, just before the toggle. */
+	public function render_menu_bar_text_size() {
+		if ( ! $this->show_text_size_here() ) {
+			return;
+		}
+		echo $this->text_size_markup(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- built from escaped parts.
+	}
+
+	/**
+	 * [gp_text_size] — the buttons anywhere else (a post's top, a sidebar, a
+	 * hook Element for phones). Prints nothing while the setting is off: the
+	 * head script and the stylesheet that make them work print only then.
+	 */
+	public function shortcode_text_size( $atts = array() ) {
+		if ( ! $this->get( 'text_size' ) ) {
+			return '';
+		}
+		$this->enqueue_toggle_script();
+		return $this->text_size_markup();
 	}
 
 	/** Register the Dark Mode Toggle block (blocks/toggle/block.json). */
@@ -871,7 +1381,7 @@ final class OGM_GP_Dark_Mode {
 		wp_enqueue_style(
 			'ogm-gpdm-admin',
 			OGM_GPDM_URL . 'assets/admin/gp-dark-mode-admin.css',
-			array( 'dashicons' ),
+			array(),
 			OGM_GPDM_VERSION
 		);
 
@@ -983,6 +1493,8 @@ final class OGM_GP_Dark_Mode {
 		if ( '' !== $generated_code ) {
 			if ( 'empty' === $generated_code ) {
 				echo '<div class="notice notice-warning is-dismissible"><p>' . esc_html__( 'No usable GeneratePress Global Colors found — nothing was generated.', 'gp-dark-mode' ) . '</p></div>';
+			} elseif ( 'failed' === $generated_code ) {
+				echo '<div class="notice notice-error is-dismissible"><p>' . esc_html__( 'The palette was generated, but the database refused to save it, so the previous one is still in place. If it keeps happening, check the site’s database error log.', 'gp-dark-mode' ) . '</p></div>';
 			} else {
 				echo '<div class="notice notice-success is-dismissible"><p>' . esc_html__( 'Dark palette generated. Review it below, then tick “Output the generated palette” and save.', 'gp-dark-mode' ) . '</p></div>';
 			}
@@ -997,6 +1509,10 @@ final class OGM_GP_Dark_Mode {
 				'restored'    => array( 'notice-success', __( 'Backup swapped in as the AI stylesheet.', 'gp-dark-mode' ) ),
 				'no-proposal' => array( 'notice-error', __( 'No proposal to apply.', 'gp-dark-mode' ) ),
 				'no-backup'   => array( 'notice-error', __( 'No backup to swap in.', 'gp-dark-mode' ) ),
+				'apply-failed'   => array( 'notice-error', __( 'The database refused to save the AI stylesheet, so nothing changed and the proposal is still here. If it keeps happening, check the site’s database error log.', 'gp-dark-mode' ) ),
+				'restore-failed' => array( 'notice-error', __( 'The database refused to save the swap, so the AI stylesheet is unchanged. If it keeps happening, check the site’s database error log.', 'gp-dark-mode' ) ),
+				'save-failed'    => array( 'notice-error', __( 'The database refused to save the change, so nothing changed. If it keeps happening, check the site’s database error log.', 'gp-dark-mode' ) ),
+				'accent-kept'    => array( 'notice-success', $this->get( 'enable_generated' ) ? __( 'Dark nav accent is on: the menu bar is filled with your accent color in dark mode again. If the site uses a page cache, purge it so visitors get the change.', 'gp-dark-mode' ) : __( 'Dark nav accent is on: the menu bar is filled with the accent color in dark mode again — the built-in blue until you enable the generated palette, which uses your site’s own accent. If the site uses a page cache, purge it so visitors get the change.', 'gp-dark-mode' ) ),
 				'reset'       => array( 'notice-success', __( 'All settings were reset to factory defaults. Auto-detected modules were re-enabled, and the Manual CSS is back on the bundled defaults.', 'gp-dark-mode' ) ),
 			);
 			if ( isset( $ai_notices[ $ai_code ] ) ) {
@@ -1085,6 +1601,7 @@ final class OGM_GP_Dark_Mode {
 		echo '<label><input type="checkbox" name="' . esc_attr( self::OPT_KEY ) . '[enable_generated]" value="1" ' . checked( 1, (int) $s['enable_generated'], false ) . ' /> ';
 		echo esc_html__( 'Enable this stylesheet — include the generated palette in the CSS the plugin outputs. Unchecked, it stays saved here but visitors never receive it.', 'gp-dark-mode' ) . '</label>';
 		$generated = $this->generated_css();
+		echo self::balance_note_html( $generated, __( 'The generated palette has a problem:', 'gp-dark-mode' ), __( 'Visitors get it closed off where it ends, so the other stylesheets are safe. Generate it again to replace it.', 'gp-dark-mode' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped inside.
 		echo '<textarea readonly class="large-text code" rows="8" spellcheck="false">';
 		echo esc_textarea( '' !== trim( $generated ) ? $generated : __( '— not generated yet — click “Generate from Global Colors” below —', 'gp-dark-mode' ) );
 		echo '</textarea>';
@@ -1101,6 +1618,7 @@ final class OGM_GP_Dark_Mode {
 		echo esc_html__( 'Enable this stylesheet — include the AI stylesheet in the CSS the plugin outputs. Unchecked, it stays saved here but visitors never receive it.', 'gp-dark-mode' ) . '</label>';
 
 		$ai_css = OGM_GPDM_AI::ai_css();
+		echo self::balance_note_html( $ai_css, __( 'The AI stylesheet has a problem:', 'gp-dark-mode' ), __( 'Visitors get it closed off where it ends, so your Manual CSS and the rest of the site’s styles are safe. Run a review to replace it, or swap in the backup if there is one.', 'gp-dark-mode' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped inside.
 		echo '<textarea readonly class="large-text code" rows="10" spellcheck="false">';
 		echo esc_textarea( '' !== trim( $ai_css ) ? $ai_css : __( '— empty — run a review and apply its proposal to fill this layer —', 'gp-dark-mode' ) );
 		echo '</textarea>';
@@ -1130,7 +1648,11 @@ final class OGM_GP_Dark_Mode {
 		echo '<label><input type="checkbox" name="' . esc_attr( self::OPT_KEY ) . '[enable_custom_css]" value="1" ' . checked( 1, (int) $s['enable_custom_css'], false ) . ' /> ';
 		echo esc_html__( 'Enable this stylesheet — include your Manual CSS in the CSS the plugin outputs. Unchecked, it stays saved here but visitors never receive it.', 'gp-dark-mode' ) . '</label>';
 
-		echo '<textarea id="ogm-gpdm-custom-css" class="large-text code" name="' . esc_attr( self::OPT_KEY ) . '[custom_css]" rows="20" spellcheck="false">' . esc_textarea( $this->custom_css() ) . '</textarea>';
+		echo self::balance_note_html( $this->custom_css(), __( 'Your Manual CSS has a problem:', 'gp-dark-mode' ), __( 'Visitors get it closed off where the Manual CSS ends, so the rest of the site’s styles are safe, but rules near it may not apply as you meant.', 'gp-dark-mode' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped inside.
+
+		// Emoji are stored as CSS escapes (1.14.0); the box shows them as typed.
+		require_once OGM_GPDM_DIR . 'includes/class-ogm-gpdm-ai.php';
+		echo '<textarea id="ogm-gpdm-custom-css" class="large-text code" name="' . esc_attr( self::OPT_KEY ) . '[custom_css]" rows="20" spellcheck="false">' . esc_textarea( OGM_GPDM_AI::readable_css( $this->custom_css() ) ) . '</textarea>';
 		echo '</div>';
 	}
 
@@ -1177,6 +1699,22 @@ final class OGM_GP_Dark_Mode {
 			echo '<p class="description ogm-gpdm-header-hint"><strong>' . esc_html__( 'Your site has a Site Header Block Element.', 'gp-dark-mode' ) . '</strong> ';
 			echo esc_html__( 'If its navigation is built inside that element rather than with GeneratePress’s own menu, the menu-bar toggle won’t appear — add the Dark Mode Toggle block to the header element instead.', 'gp-dark-mode' ) . '</p>';
 		}
+		echo '</td>';
+		echo '</tr>';
+
+		// Reader text size (1.15.0).
+		echo '<tr>';
+		echo '<th scope="row">' . esc_html__( 'Text size buttons', 'gp-dark-mode' ) . '</th>';
+		echo '<td>';
+		echo '<label><input type="checkbox" name="' . esc_attr( self::OPT_KEY ) . '[text_size]" value="1" ' . checked( 1, (int) $s['text_size'], false ) . ' /> ';
+		echo esc_html__( 'Let readers make the post text larger', 'gp-dark-mode' ) . '</label>';
+		echo '<p class="description">';
+		printf(
+			/* translators: %s: shortcode. */
+			esc_html__( 'Adds three A buttons — Normal, Large (115%%) and Larger (130%%) — to the GeneratePress menu bar on posts and pages (not the front page), just before the dark-mode switch. Only the post text grows: headings, images, embeds and ads keep their size. Each reader’s choice is remembered in their own browser. To place the buttons somewhere else as well, use the %s shortcode.', 'gp-dark-mode' ),
+			'<code>[gp_text_size]</code>'
+		);
+		echo '</p>';
 		echo '</td>';
 		echo '</tr>';
 
@@ -1291,6 +1829,7 @@ final class OGM_GP_Dark_Mode {
 		echo '</select>';
 		echo '<p class="description">' . esc_html__( 'How much reasoning the model spends on a review — higher is more thorough, slower and costs more. Each step also raises the reply allowance (16,000 / 32,000 / 48,000 / 64,000 tokens for Low to Max, the model’s thinking included) and the time limit (4 / 7 / 11 / 14 minutes).', 'gp-dark-mode' ) . '</p>';
 		echo '<p class="description">' . esc_html__( 'Models without an effort setting ignore it. OpenAI models below gpt-6 and the o-series top out at High, so Max is sent as High.', 'gp-dark-mode' ) . '</p>';
+		echo '<p class="description ogm-gpdm-effort-now"><strong>' . esc_html( self::effort_summary( $s ) ) . '</strong></p>';
 		echo '</td></tr>';
 
 		// Review mode (1.9.0): direct call vs background job.
@@ -1326,6 +1865,30 @@ final class OGM_GP_Dark_Mode {
 		$this->render_transfer_card();
 		$this->render_bundle_card();
 		$this->render_danger_zone();
+	}
+
+	/**
+	 * What a review sends with the SAVED provider, model and Effort (1.14.0):
+	 * the effort value, the reply allowance and the time limit — so a model
+	 * that takes no Effort, or refused it once, shows before a paid run.
+	 */
+	public static function effort_summary( array $s ) {
+		require_once OGM_GPDM_DIR . 'includes/class-ogm-gpdm-ai.php';
+		$provider = isset( $s['ai_provider'] ) && 'openai' === $s['ai_provider'] ? 'openai' : 'anthropic';
+		$model    = isset( $s['ai_model'] ) && '' !== trim( (string) $s['ai_model'] ) ? trim( (string) $s['ai_model'] ) : OGM_GPDM_AI::default_model( $provider );
+		$effort   = OGM_GPDM_AI::effort_for( $provider, $model, isset( $s['ai_effort'] ) ? (string) $s['ai_effort'] : '' );
+		$tokens   = number_format_i18n( OGM_GPDM_AI::max_tokens( $effort, $provider, $model ) );
+		$minutes  = (int) round( OGM_GPDM_AI::effort_timeout( $effort ) / 60 );
+		if ( null === $effort ) {
+			/* translators: 1: model id, 2: number of tokens, 3: minutes. */
+			return sprintf( __( 'With the saved settings a review uses %1$s, which takes no Effort setting: a reply allowance of %2$s tokens and a time limit of %3$d minutes.', 'gp-dark-mode' ), $model, $tokens, $minutes );
+		}
+		if ( 'anthropic' === $provider && ! OGM_GPDM_AI::sends_effort_params( $model ) ) {
+			/* translators: 1: model id, 2: number of tokens, 3: minutes. */
+			return sprintf( __( 'With the saved settings a review uses %1$s. It refused the Effort setting once, so none is sent; the reply allowance still follows Effort: %2$s tokens, with a time limit of %3$d minutes.', 'gp-dark-mode' ), $model, $tokens, $minutes );
+		}
+		/* translators: 1: model id, 2: effort level, 3: number of tokens, 4: minutes. */
+		return sprintf( __( 'With the saved settings a review uses %1$s at Effort %2$s: a reply allowance of %3$s tokens and a time limit of %4$d minutes.', 'gp-dark-mode' ), $model, ucfirst( $effort ), $tokens, $minutes );
 	}
 
 	/** Export / Import (Settings tab, 1.12.0): copy this dark mode to another site. */
@@ -1421,7 +1984,10 @@ final class OGM_GP_Dark_Mode {
 		if ( null === $import ) {
 			wp_send_json_error( array( 'message' => __( 'The preview has expired — choose the file again.', 'gp-dark-mode' ) ) );
 		}
-		OGM_GPDM_Transfer::apply( $this, $import );
+		$result = OGM_GPDM_Transfer::apply( $this, $import );
+		if ( is_wp_error( $result ) ) {
+			wp_send_json_error( array( 'message' => $result->get_error_message() ) );
+		}
 		delete_transient( OGM_GPDM_Transfer::PENDING_PREFIX . get_current_user_id() );
 		wp_send_json_success( array( 'message' => __( 'Imported.', 'gp-dark-mode' ) ) );
 	}
@@ -1642,7 +2208,7 @@ final class OGM_GP_Dark_Mode {
 
 		$proposal = OGM_GPDM_AI::proposal();
 		$backup   = OGM_GPDM_AI::backup();
-		$status   = OGM_GPDM_AI::polled_status();
+		$status   = OGM_GPDM_AI::polled_status( $this );
 
 		echo '<h2 class="ogm-gpdm-subhead">' . esc_html__( 'AI Review', 'gp-dark-mode' ) . '</h2>';
 		echo '<p class="description">' . esc_html__( 'Sends the AI Context Bundle to the provider configured under Settings and proposes a replacement for the AI stylesheet above. The review runs behind the scenes (via WP-Cron) and this page follows along, showing the proposal when it’s ready: a direct review takes a few minutes, a background one usually a few minutes but occasionally up to an hour (see Review mode under Settings). Costs are billed to your own API account — from a few cents to about a dollar per run, depending on model and Effort.', 'gp-dark-mode' ) . '</p>';
@@ -1652,7 +2218,7 @@ final class OGM_GP_Dark_Mode {
 		// reviews can be iterated ("good, but also fix X and Y…").
 		$instructions = get_option( OGM_GPDM_AI::INSTRUCTIONS_KEY, '' );
 		echo '<p><label for="ogm-gpdm-ai-instructions">' . esc_html__( 'Instructions for this review (optional — the reviewer prioritizes these):', 'gp-dark-mode' ) . '</label></p>';
-		echo '<textarea id="ogm-gpdm-ai-instructions" name="' . esc_attr( self::OPT_KEY ) . '[ai_instructions]" class="large-text" rows="5" spellcheck="false" placeholder="' . esc_attr__( 'e.g. The homepage pagination needs work; the footer menu links should be white; the background behind the featured posts should be dark…', 'gp-dark-mode' ) . '">' . esc_textarea( is_string( $instructions ) ? $instructions : '' ) . '</textarea>';
+		echo '<textarea id="ogm-gpdm-ai-instructions" name="' . esc_attr( self::OPT_KEY ) . '[ai_instructions]" class="large-text" rows="5" spellcheck="false" placeholder="' . esc_attr__( 'e.g. The homepage pagination needs work; the footer menu links should be white; the background behind the featured posts should be dark…', 'gp-dark-mode' ) . '">' . esc_textarea( OGM_GPDM_AI::readable_text( is_string( $instructions ) ? $instructions : '' ) ) . '</textarea>';
 
 		echo '<p><button type="button" class="button button-primary" id="ogm-gpdm-run-review"' . ( OGM_GPDM_AI::is_running() ? ' disabled' : '' ) . '>' . esc_html__( 'Run AI Review', 'gp-dark-mode' ) . '</button> ';
 		echo '<span id="ogm-gpdm-review-status" aria-live="polite">';
@@ -1677,6 +2243,8 @@ final class OGM_GP_Dark_Mode {
 			if ( '' !== trim( (string) $proposal['notes'] ) ) {
 				echo '<p class="description">' . nl2br( esc_html( $proposal['notes'] ) ) . '</p>';
 			}
+
+			echo self::balance_note_html( $proposal['css'], __( 'This proposal has a problem — the reply may have been cut off:', 'gp-dark-mode' ), __( 'If you apply it, visitors get it closed off where it ends, so your Manual CSS and the rest of the site’s styles are safe. Check the end of the diff first.', 'gp-dark-mode' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped inside.
 
 			$diff = wp_text_diff(
 				OGM_GPDM_AI::ai_css(),
@@ -1760,11 +2328,14 @@ final class OGM_GP_Dark_Mode {
 		// deliberately stays ON: unlike the AI proposal/backup blobs, this is
 		// front-end state (read on every page when the palette is enabled)
 		// and only a couple of KB.
-		update_option( self::GEN_KEY, self::sanitize_css( $css ), true );
+		// Checked, with 4-byte characters (a Global Color named with an
+		// emoji, say) escaped for utf8mb3 tables (1.14.0).
+		require_once OGM_GPDM_DIR . 'includes/class-ogm-gpdm-ai.php';
+		$saved = self::save_option( self::GEN_KEY, OGM_GPDM_AI::storable_css( self::sanitize_css( $css ) ), true );
 
 		$url = add_query_arg(
 			'gpdm-generated',
-			'' === $css ? 'empty' : '1',
+			'' === $css ? 'empty' : ( is_wp_error( $saved ) ? 'failed' : '1' ),
 			admin_url( 'options-general.php?page=' . self::PAGE_SLUG )
 		);
 		// Land on the tab the action belongs to — a hashless redirect dumps
@@ -1814,10 +2385,14 @@ final class OGM_GP_Dark_Mode {
 
 		// The owner's instructions for this run (also prefills the next one).
 		$instructions = isset( $_POST['instructions'] ) ? sanitize_textarea_field( wp_unslash( $_POST['instructions'] ) ) : '';
-		update_option( OGM_GPDM_AI::INSTRUCTIONS_KEY, mb_substr( $instructions, 0, 4000 ), false );
+		$saved        = self::save_option( OGM_GPDM_AI::INSTRUCTIONS_KEY, OGM_GPDM_AI::storable_text( mb_substr( $instructions, 0, 4000 ) ), false );
+		if ( is_wp_error( $saved ) ) {
+			// A review run on the previous instructions would surprise the owner.
+			wp_send_json_error( array( 'message' => __( 'Your instructions couldn’t be saved, so the review wasn’t started.', 'gp-dark-mode' ) . ' ' . $saved->get_error_message() ) );
+		}
 
-		OGM_GPDM_AI::set_status( 'running' );
-		wp_schedule_single_event( time() - 1, 'ogm_gpdm_run_ai_review' );
+		$run = OGM_GPDM_AI::set_status( 'running' );
+		wp_schedule_single_event( time() - 1, 'ogm_gpdm_run_ai_review', array( $run['run'] ) );
 		if ( function_exists( 'spawn_cron' ) ) {
 			spawn_cron();
 		}
@@ -1839,10 +2414,13 @@ final class OGM_GP_Dark_Mode {
 		wp_send_json_success(
 			array(
 				'state'   => $status['state'],
-				'message' => isset( $status['message'] ) ? $status['message'] : '',
+				// Stored with 4-byte characters as entities (1.14.0); the page
+				// sets this as text, so turn them back.
+				'message' => isset( $status['message'] ) ? OGM_GPDM_AI::readable_text( $status['message'] ) : '',
 				'mode'    => isset( $status['mode'] ) ? $status['mode'] : 'direct',
 				'phase'   => isset( $status['phase'] ) ? $status['phase'] : '',
-				'started' => isset( $status['started'] ) ? (int) $status['started'] : 0,
+				'started'   => isset( $status['started'] ) ? (int) $status['started'] : 0,
+				'canceling' => ! empty( $status['canceling'] ),
 			)
 		);
 	}
@@ -1859,6 +2437,10 @@ final class OGM_GP_Dark_Mode {
 		$result = OGM_GPDM_AI::cancel_job( $this );
 		if ( is_wp_error( $result ) ) {
 			wp_send_json_error( array( 'message' => $result->get_error_message() ) );
+		}
+		if ( 'canceling' === $result ) {
+			// Anthropic is stopping the batch: the page keeps following the run.
+			wp_send_json_success( array( 'message' => OGM_GPDM_AI::readable_text( OGM_GPDM_AI::status()['message'] ), 'canceling' => true ) );
 		}
 		wp_send_json_success( array( 'message' => __( 'Review canceled.', 'gp-dark-mode' ) ) );
 	}
@@ -1888,9 +2470,21 @@ final class OGM_GP_Dark_Mode {
 		}
 	}
 
-	/** Cron callback: execute the review and record the outcome. */
-	public function run_ai_review_cron() {
+	/**
+	 * Cron callback: execute the review and record the outcome.
+	 *
+	 * @param string $run_id The run this event was scheduled for ('' from an
+	 *                       event scheduled before 1.13.3).
+	 */
+	public function run_ai_review_cron( $run_id = '' ) {
 		require_once OGM_GPDM_DIR . 'includes/class-ogm-gpdm-ai.php';
+
+		// Only the run this event belongs to, still queued and live: an event
+		// for a run ruled dead or replaced makes no paid call (1.13.3).
+		$run = OGM_GPDM_AI::claim_run( is_string( $run_id ) ? $run_id : '' );
+		if ( null === $run ) {
+			return;
+		}
 
 		// High/Max effort calls can run for many minutes; give the worker the
 		// full run window where the host allows it.
@@ -1901,7 +2495,13 @@ final class OGM_GP_Dark_Mode {
 			set_time_limit( OGM_GPDM_AI::RUN_TIMEOUT + 60 );
 		}
 
-		$result = OGM_GPDM_AI::run_review( $this );
+		$result = OGM_GPDM_AI::run_review( $this, $run );
+
+		// A newer run took over while this one was calling the model: its
+		// status (and background job id) is not ours to close.
+		if ( ! OGM_GPDM_AI::owns_status( $run ) || ( is_wp_error( $result ) && 'ogm_gpdm_ai_superseded' === $result->get_error_code() ) ) {
+			return;
+		}
 
 		if ( is_wp_error( $result ) ) {
 			OGM_GPDM_AI::set_status( 'error', $result->get_error_message() );
@@ -1927,7 +2527,10 @@ final class OGM_GP_Dark_Mode {
 		require_once OGM_GPDM_DIR . 'includes/class-ogm-gpdm-ai.php';
 		$result = OGM_GPDM_AI::apply_proposal( $this );
 
-		$this->redirect_with_ai_code( is_wp_error( $result ) ? 'no-proposal' : 'applied' );
+		if ( is_wp_error( $result ) ) {
+			$this->redirect_with_ai_code( 'ogm_gpdm_ai_no_proposal' === $result->get_error_code() ? 'no-proposal' : 'apply-failed' );
+		}
+		$this->redirect_with_ai_code( 'applied' );
 	}
 
 	/** Discard the stored proposal. */
@@ -1953,7 +2556,10 @@ final class OGM_GP_Dark_Mode {
 		require_once OGM_GPDM_DIR . 'includes/class-ogm-gpdm-ai.php';
 		$result = OGM_GPDM_AI::restore_backup( $this );
 
-		$this->redirect_with_ai_code( is_wp_error( $result ) ? 'no-backup' : 'restored' );
+		if ( is_wp_error( $result ) ) {
+			$this->redirect_with_ai_code( 'ogm_gpdm_ai_no_backup' === $result->get_error_code() ? 'no-backup' : 'restore-failed' );
+		}
+		$this->redirect_with_ai_code( 'restored' );
 	}
 
 	/**
@@ -1967,6 +2573,7 @@ final class OGM_GP_Dark_Mode {
 		check_ajax_referer( 'ogm_gpdm_refresh_models', 'nonce' );
 
 		require_once OGM_GPDM_DIR . 'includes/class-ogm-gpdm-ai.php';
+		self::no_proxy_cache(); // 1.13.3: a cached "save the key first" outlived the fix.
 
 		$provider = isset( $_POST['provider'] ) ? sanitize_key( wp_unslash( $_POST['provider'] ) ) : '';
 		if ( ! array_key_exists( $provider, OGM_GPDM_AI::providers() ) ) {
@@ -2027,6 +2634,9 @@ final class OGM_GP_Dark_Mode {
 			'ogm_gpdm_ai_host_capped',
 			'ogm_gpdm_audit',
 			'ogm_gpdm_import_backup',
+			'ogm_gpdm_ai_plain_models',
+			self::NOTICE_KEY,
+			self::VERSION_KEY, // activate() records it again, as on a fresh install.
 		);
 		foreach ( $options as $option ) {
 			delete_option( $option );
@@ -2057,13 +2667,17 @@ final class OGM_GP_Dark_Mode {
 		return '' !== $host ? $host : 'site';
 	}
 
-	/** Branded OGM header. */
+	/**
+	 * Branded header (1.13.2): the "Velvet Moon" logo from the brand kit as
+	 * the h1. The kit asks for the horizontal logo at 240 px wide or more;
+	 * 260 × 36 is its ink cropped close (assets/img/logo.svg, lettering
+	 * outlined, so no web font is needed).
+	 */
 	private function render_header() {
 		echo '<div class="ogm-gpdm-header">';
 		echo '<div class="ogm-gpdm-brand">';
-		echo '<span class="ogm-gpdm-mark" aria-hidden="true"><span class="dashicons dashicons-lightbulb"></span></span>';
 		echo '<div class="ogm-gpdm-brand-text">';
-		echo '<h1>' . esc_html__( 'GP Dark Mode', 'gp-dark-mode' ) . '</h1>';
+		echo '<h1 class="ogm-gpdm-logo"><img src="' . esc_url( OGM_GPDM_URL . 'assets/img/logo.svg?ver=' . OGM_GPDM_VERSION ) . '" width="260" height="36" alt="' . esc_attr__( 'GP Dark Mode', 'gp-dark-mode' ) . '"></h1>';
 		echo '<p class="ogm-gpdm-tagline">' . esc_html__( 'No-flash dark mode for GeneratePress — by Orchard Grove Media', 'gp-dark-mode' ) . '</p>';
 		echo '</div>';
 		echo '</div>';
@@ -2088,6 +2702,8 @@ final class OGM_GP_Dark_Mode {
 		echo '<li><span class="ogm-gpdm-dot ' . ( $s['respect_system'] ? 'is-on' : '' ) . '"></span><span class="label">' . esc_html__( 'System preference', 'gp-dark-mode' ) . '</span><span class="value">' . ( $s['respect_system'] ? esc_html__( 'Respected', 'gp-dark-mode' ) : esc_html__( 'Ignored', 'gp-dark-mode' ) ) . '</span></li>';
 
 		echo '<li><span class="ogm-gpdm-dot ' . ( $s['show_toggle'] ? 'is-on' : '' ) . '"></span><span class="label">' . esc_html__( 'Menu-bar toggle', 'gp-dark-mode' ) . '</span><span class="value">' . ( $s['show_toggle'] ? esc_html__( 'Shown', 'gp-dark-mode' ) : esc_html__( 'Hidden', 'gp-dark-mode' ) ) . '</span></li>';
+
+		echo '<li><span class="ogm-gpdm-dot ' . ( $s['text_size'] ? 'is-on' : '' ) . '"></span><span class="label">' . esc_html__( 'Text size buttons', 'gp-dark-mode' ) . '</span><span class="value">' . ( $s['text_size'] ? esc_html__( 'On', 'gp-dark-mode' ) : esc_html__( 'Off', 'gp-dark-mode' ) ) . '</span></li>';
 
 		echo '<li><span class="ogm-gpdm-dot ' . ( $s['enable_ai_css'] ? 'is-on' : '' ) . '"></span><span class="label">' . esc_html__( 'AI stylesheet', 'gp-dark-mode' ) . '</span><span class="value">' . ( $s['enable_ai_css'] ? esc_html__( 'On', 'gp-dark-mode' ) : esc_html__( 'Off', 'gp-dark-mode' ) ) . '</span></li>';
 

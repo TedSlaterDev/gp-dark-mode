@@ -64,6 +64,24 @@ proof of the behaviors described here.
   (0,1,1), so those keep `--field-border` on focus, as all fields inside
   `.site-content` do. GP's navigation search and search modal fields are
   borderless (`border: 0`) and unaffected.
+- Reader text size (1.15.0, setting `text_size`, default 0). While on, the
+  head script copies `localStorage['text-size']` (cookie `text-size`, 365d,
+  SameSite=Lax, as fallback) onto `<html>` as `data-text-size="large"` or
+  `"larger"` before first paint; any other value, and Normal, means no
+  attribute. `assets/css/text-size.css` sets `--gpdm-text-scale` (1.15 /
+  1.3) under those attributes and gives the text blocks directly inside
+  `.entry-content` (`p ul ol dl blockquote table pre figure details
+  address`) `font-size: calc(var(--gpdm-text-scale) * 1em)`. Buttons:
+  `span.gpdm-text-size[role=group][aria-label="Text size"]` holding three
+  `button.gpdm-ts-btn[data-gpdm-size=normal|large|larger][aria-pressed]`,
+  each an inline-SVG "A" (12 / 15 / 18 px), no ids. Placement:
+  `generate_menu_bar_items` @19 (just before the toggle) where
+  `show_text_size_here()` holds — `is_singular()` and not the front page,
+  filter `ogm_gpdm_show_text_size` — and the `[gp_text_size]` shortcode,
+  which prints nothing while the setting is off. The toggle script binds
+  every group, presses the saved size on load, and on a click sets or
+  removes the attribute; Normal removes the localStorage key AND the
+  cookie. Filter: `ogm_gpdm_text_size_markup`.
 
 ## 2. The five stylesheet layers (cascade order)
 
@@ -82,6 +100,13 @@ themes fall back to a late standalone stylesheet.
 | 4a | AI stylesheet | option `ogm_gpdm_ai_css` (autoloaded) | `enable_ai_css` (default 1) | Machine-owned. Each accepted proposal replaces it wholesale. Backup/swap (`ogm_gpdm_ai_backup`) operates on THIS layer only. |
 | 4b | Manual CSS | setting `custom_css` | `enable_custom_css` (default 1) | The owner's layer. Loads LAST, always wins, never touched by the AI. Starts EMPTY — since 1.6.0 the plugin ships no site-specific CSS; the reference site's old residue is a test fixture (`tests/fixtures/theme-manual-css.css`), pasted into that site's own Manual tab at deploy. |
 
+The reader text size stylesheet (1.15.0) is not a layer: shipped and
+balanced like the framework, it prints straight after it (before Layer 2)
+only while `text_size` is on. Its post-text selectors are (0,3,1), so they
+beat the site's own post-text rules (live: `body.single .entry-content`
+(0,2,1)) even though those print later; the Manual CSS can still override
+them with the same selector, since it prints after.
+
 `tests/coverage.php` proves the 1.2.0 decomposition was lossless: all 341
 selector+declaration pairs of the pre-split seed exist in the union of
 framework + modules + the reference site's residue (a fixture since 1.6.0,
@@ -96,7 +121,7 @@ names the release and reason); anything unlisted still fails. First entries
 Registered (Settings API, sanitized by `sanitize_settings`):
 
 - `ogm_gpdm_settings` — default_theme, respect_system, show_toggle,
-  enable_custom_css, enable_ai_css, accent_nav, enable_generated,
+  text_size (1.15.0), enable_custom_css, enable_ai_css, accent_nav, enable_generated,
   modules{slug:0|1}, ai_provider, ai_api_key_anthropic, ai_api_key_openai,
   ai_model ('' = provider default), custom_css.
 
@@ -106,6 +131,11 @@ Unregistered (programmatic state — see invariant #1):
   (autoload yes — front-end), `ogm_gpdm_ai_proposal`, `ogm_gpdm_ai_backup`,
   `ogm_gpdm_ai_status`, `ogm_gpdm_ai_instructions`, `ogm_gpdm_ai_models`
   (all autoload no — admin-only).
+- 1.14.0: `ogm_gpdm_version` (autoload yes — read on every request by
+  `maybe_upgrade()`), `ogm_gpdm_upgrade_notice` (`{from, items[]}`, autoload
+  no), `ogm_gpdm_ai_plain_models` (Claude ids that refused effort/fallbacks,
+  last 20, autoload no). Reset deletes all three; `activate()` then records
+  the version again, as on a fresh install.
 
 `uninstall.php` deletes every option above, looping all sites on multisite.
 
@@ -117,7 +147,10 @@ Unregistered (programmatic state — see invariant #1):
    palette, wiped the seed fallback, and zeroed the modules map before we
    learned this. Programmatic state lives in separate UNREGISTERED options.
    (Migrations run on `plugins_loaded`, before `admin_init` registers the
-   sanitizer, so they may write the settings option raw.)
+   sanitizer, so they may write the settings option raw.) Code that has
+   already run `sanitize_settings()` detaches the hooked copy around its own
+   `update_option` (Transfer `write()`, `handle_reset()`): a second pass reads
+   a just-cleared key field ('') as "keep the stored key" (1.13.3).
 2. **No free text in redirect query strings.** mod_security-class WAFs 403
    URLs carrying quoted provider error text (live-verified: the admin saw
    "Forbidden" instead of the real error). Redirects carry fixed codes only;
@@ -135,11 +168,147 @@ Unregistered (programmatic state — see invariant #1):
 6. **Truncated model replies are rejected, never stored** (`max_tokens` /
    `length` stop reasons; an unclosed ``` fence in extract_css is treated as
    truncation). A truncated "complete replacement" silently deletes tail
-   rules and the diff can't reveal it.
+   rules and the diff can't reveal it. Unfenced text (a reply copied as
+   rendered text loses its ``` lines) must pass `OGM_GPDM_CSS::is_complete()`
+   — blocks, comments and strings closed, ends at `}` or `*/` — with any
+   prose before the first rule split off as notes (1.13.3).
 7. **Nothing the AI produces is applied without a human click**, and applying
    can only ever replace the machine-owned Layer 4a.
 8. **Upgrades render pixel-identically** (see migrations).
 9. **Icons and widget chrome never depend on site fonts** (inline SVG).
+10. **Nothing printed can close its `<style>` element, and nothing empties
+   it.** `sanitize_css()` strips `</style`/`<style`/`</script`/`<script` until
+   nothing changes (one pass reassembled `</</stylestyle>`), and
+   `escape_style_breakout()` turns any `</style` or `</script` left in the
+   FINAL printed string — after the minifier, which can create one by
+   removing a comment (`</sty/**/le>`) — into `\3c /…`. `minify()` uses
+   possessive string patterns (the plain form overflowed the PCRE JIT stack
+   on a quoted string over ~8 KB, an inline SVG data URI) and returns its
+   input unminified if any `preg_*` fails: '' would drop the framework and
+   every layer sitewide.
+11. **utf8mb3 tables refuse a whole write holding one 4-byte character**, and
+   `update_option()` just returns false. Model output and owner text pass
+   through `OGM_GPDM_AI::storable_css()` (six-digit CSS escapes, `\01F319`,
+   which need no terminating space) or `storable_text()` (`&#x1F319;`;
+   `readable_text()` turns them back for the instructions box), and
+   `store_proposal()` reads the proposal back: a refused write is an error,
+   never "a proposal is ready" over the previous one. 1.14.0 extends both
+   halves to every write: Manual CSS, `ai_model`, imports (every layer and
+   setting string), the generated palette and the contrast check's selectors
+   and samples go through `storable_*` (the Manual box shows
+   `readable_css()`), and every option write goes through
+   `OGM_GP_Dark_Mode::save_option()` (update, then read back with `===`:
+   `update_option()` returns false for "unchanged" too) or `write_settings()`
+   (the same, with the registered sanitizer detached — invariant 1). A
+   failed write is reported, never "saved"; Apply puts the previous backup
+   back and keeps the proposal, Restore puts the current stylesheet back,
+   Import reports the parts that failed and keeps its Undo. A background
+   result the database refuses is collected again at the next two checks
+   before the run ends (`status.store_failures`). The contrast-check script
+   cuts long strings with `cut()`, which never splits a surrogate pair, and
+   `save_from_json()` turns any lone surrogate into U+FFFD: half an emoji made
+   `json_decode()` fail and the whole check was lost.
+12. **No site-written layer can reach the CSS printed after it** (1.14.0).
+   All layers print in ONE `<style>`, and GeneratePress appends its dynamic
+   CSS (`:root` Global Colors, typography) to the same handle afterwards; one
+   missing `}` in the Manual CSS swallowed GP's colors in light mode too.
+   `OGM_GPDM_CSS::balance()` reads a layer the way CSS Syntax 3 does (a
+   newline ends a string; an unquoted `url(` runs to `)`; inside `( )`/`[ ]`
+   a `}` is a token and inside `{ }` a `)` is; a top-level `}` or `;` starts
+   a selector that swallows the next rule) and returns the tail a browser
+   would supply at end of file: `*/`, the quote, `)`, the bracket closers
+   innermost first, then `;` after an unfinished at-rule or `{}` after an
+   unfinished selector. `enqueue_front_assets()` minifies each layer, then
+   `close_open()`s the generated palette, the AI stylesheet and the Manual
+   CSS — the exact text the browser reads — and joins layers with "\n".
+   Shipped files are tested balanced instead. Balanced layers print exactly
+   as in 1.13.3 apart from those newlines (compared on both golden sites).
+   Unbalanced Manual CSS is SAVED, with a settings warning naming the line
+   (`balance_message()`); the Generated/AI/Manual tabs, a proposal and an
+   import preview show the same note. The 1.13.3 refusal of an incomplete
+   UNFENCED paste stays: that is a cut-off selection, not owner CSS.
+13. **Never change a setting because of an update** (1.14.0). Before 1.14.0
+   no version was stored, so "updated from" is unknowable: `note_version()`
+   queues every `visible_changes()` entry newer than the stored version (all
+   of them when it is ''), merges with a notice still showing (keeping the
+   older `from`), and records the version. The notice lists only entries
+   whose `applies` condition holds with the current settings; "Keep the
+   accent-colored menu" is a button (nonced admin-post) that sets
+   `accent_nav` and drops that line. A fresh install (`activate()`) and a
+   site with no settings row (a network-activated sub-site) record the
+   version silently. A release that changes printed CSS adds a
+   `visible_changes()` entry: `tests/fixtures/golden-*.css` fail until
+   regenerated (`UPDATE_GOLDEN=1 php tests/smoke.php`) as the reminder.
+14. **Effort goes to Claude by version, not by name list** (1.14.0):
+   `is_effort_claude()` is true for Opus 4.6–4.8, Sonnet 4.6 and any
+   `claude-<family>-N` with N ≥ 5, so models released later get Effort and
+   the scaled allowance. A direct call answered 400 whose message names
+   `effort`/`output_config`/`fallbacks` is retried ONCE without them (the
+   `$plain` flag, so a failed remember can't loop) and the model is
+   remembered in `ogm_gpdm_ai_plain_models`; a batch can't be resubmitted
+   from the check, so the model is remembered and the owner told to run it
+   again (a 400 isn't billed). `effort_summary()` prints what the saved
+   settings will send under the Effort row.
+15. **Reader text size changes font-size only, of post text only** (1.15.0).
+   Never `zoom` or `transform`: classic-editor posts put images inside
+   paragraphs, and zoom would scale them and every ad. Only the text blocks
+   directly inside `.entry-content` are sized, in `em`, so they grow from the
+   post's own size: never `> *` or `div` (ad slots, share buttons and polls
+   are divs), never headings. Text inside block wrappers (Group, Columns)
+   keeps its size — accepted. A theme that sizes `p` itself larger than the
+   post area would see Large come out smaller than intended; the readme
+   gives the Manual-CSS line that restores it with `--gpdm-text-scale`. The
+   reader's choice lives only in their browser and is applied by the head
+   script, so cached pages stay identical for everyone. With the setting
+   off, nothing new prints: not the stylesheet, not a byte of head script,
+   not the buttons; the golden files are unchanged.
+
+**Review fixes (1.13.3, 2026-11-17).** A four-lens review of 1.13.2 confirmed
+ten bugs; each now has a regression test: the minifier emptying the sheet on
+a long quoted string (invariant 10); `</style>` breakouts through a comment or
+a nested tag (10); Undo keeping an imported API key on a site that had none
+(1); a reply with an emoji lost on utf8mb3 tables while an older proposal was
+shown as new (11); a live Max-effort call ruled dead and its late finish
+closing the next run (§5: run ids); Cancel ignoring the provider's answer and
+never deleting its copy (§5); a GP Premium merged header painted opaque, and
+see-through header colors treated as light (§4b); pasted prose or a cut-off
+selection accepted as a stylesheet (6); Refresh models without the no-cache
+headers (§5); and switching provider keeping the other provider's model.
+
+**Improvements (1.14.0, 2026-11-17).** Four of the review's improvement
+ideas, chosen by the owner: broken layers closed off at their end and saved
+with a warning rather than refused (invariant 12); 4-byte characters stored
+as escapes on every site and every write checked (11); the installed version
+recorded and an update notice of reader-visible changes, with a one-click
+way back for the menu and no automatic setting change (13); and Effort by
+Claude version with one retry when a model refuses it (14). Decisions:
+conversion runs on every site (not only on utf8mb3 tables: an escape means
+the same character to a browser, and detecting the charset per table would
+add a query); "Provider default" still follows the newest Opus; no separate
+setting was added for the 1.11.0 surface darkening (the notice points to a
+Manual rule). While testing, three more gaps were closed: a top-level `;`
+(the `};` typo) is reported like a stray `}`; Apply and Restore roll back
+their first write when the second is refused; and the Effort summary avoided
+"a 11-minute" by saying "a time limit of N minutes".
+
+**Text size (1.15.0, 2026-11-27).** The owner asked for a way to let
+readers enlarge post text, and chose: the GeneratePress menu bar next to the
+toggle, three sizes, post text only. Built into this plugin because it
+shares the toggle's no-flash head script, storage helpers and menu-bar
+placement. Decisions: Normal, 115% and 130% (three sizes, as chosen; the
+group stays 3 × 28 px in the menu bar); buttons only on single views other than the front
+page (archives have no post text; front pages are usually built from
+blocks); off by default with no `visible_changes()` entry, since nothing
+changes until it's turned on. On the reference site the menu bar's items are
+hidden on phones, so the buttons are too; `[gp_text_size]` in a hook
+Element is the documented way to reach phones. Its menu bar is also nearly
+full: on an offline copy of its header (saved HTML, its GP and child CSS,
+scripts and images off), the group (about 100 px) pushes the menu bar onto
+a second row at viewport widths 961–1079 px; below 961 its header layout
+changes and everything fits again. Measured the same way, buttons shrunk
+to the 24 px minimum still wrap it at 1045 px and below (1024 included), so
+the 28 px targets stay. The readme gives a
+Manual-CSS line that hides the menu-bar copy at chosen widths.
 
 ## 4b. GeneratePress surfaces + menu (1.11.0)
 
@@ -154,7 +323,13 @@ inside-page-header) / footer widgets / site-info → `var(--surface)`; dropdowns
 (merged over `generate_get_color_defaults()`; `var(--slug)` resolved through
 the Global Colors, var() fallbacks allowed) is LIGHT (luminance ≥ 0.5) and,
 with the generated palette enabled, not a slug the palette redefines
-(`palette_slugs()`). Gradients/unknown slugs/empty → untouched. Each printed
+(`palette_slugs()`). Gradients/unknown slugs/empty → untouched, and so is
+any color with alpha below 1 (`alpha_below_one()`: rgba/hsla/`/ a` forms;
+8-digit hex never parses) — painting a see-through header solid hides what's
+behind it. The header selector is `.site-header:not(:where(.header-wrap
+.site-header))`: GP Premium's "Merge with content" Header Element wraps the
+header in `.header-wrap` and makes it transparent over the page hero, and
+`:where()` keeps the rule at (0,2,1) so Manual CSS still overrides it (1.13.3). Each printed
 rule also sets `color: var(--text)`. Why: plugin defaults on a vanilla GP site
 left header/comments/footer white under light text (found by the contrast
 check: 80 failures + 16 panels → 0 + 0). Caveat seen in E2E: once a site saves
@@ -212,8 +387,10 @@ the old stale check blamed cron (greport, 2026-10-14).
 Status carries `mode`, `phase` (queued → bundle → calling | submitted) +
 `phase_at`, provider/model/effort, and for background `job {id, budget}` +
 `checked`. `stale_reason()`: direct `calling` dies at phase_at +
-effort_timeout + 60 → "host ended the request" (+ learn in Automatic);
-queued/bundle at RUN_TIMEOUT; background `submitted` at BACKGROUND_TIMEOUT
+effort_timeout + 60 → "host ended the request" (+ learn in Automatic) —
+measured from phase_at ONLY (1.13.3: also requiring started + RUN_TIMEOUT
+ruled a live Max call dead after a slow cron queue); queued/bundle at
+RUN_TIMEOUT, and a queued run ruled dead has its cron event unscheduled; background `submitted` at BACKGROUND_TIMEOUT
 (26 h). Background path: `submit_background()` POSTs an Anthropic batch of one
 (`custom_id` gpdm-review, same params as direct minus `fallbacks` + beta
 header — batches reject them) or an OpenAI Responses `background:true,
@@ -221,9 +398,27 @@ store:true` request; `check_job()` (page poll, throttled CHECK_INTERVAL 8 s;
 cron `ogm_gpdm_check_ai_job` every 60 s, forced) polls → results JSONL /
 response output → `store_proposal()` → `forget_job()` DELETEs the provider
 copy. 408/409/429/5xx/network = retry with a note; other 4xx = error.
-`cancel_job()` (AJAX `ogm_gpdm_ai_cancel`) cancels background jobs only.
-Status/start/cancel AJAX send `X-Accel-Expires: 0` + JS cache-buster `t`
-(WordKeeper caches admin-ajax POSTs by URL+body).
+**Run ids (1.13.3).** `set_status('running')` gives each run a random `run`
+id (kept when the run closes) and `handle_ai_start` passes it as the cron
+event's argument. `run_ai_review_cron( $run_id )` first `claim_run()`s: the
+status must be that run, still `running`, phase `queued`, not stale — else no
+provider call (an event scheduled before 1.13.3 has no id and takes the
+queued run). `run_review()` re-checks after the bundle, before any paid call.
+After the call, the outcome is written only if `owns_status( $run )`: a late
+finish never closes a newer run (it dropped that run's batch id, so the batch
+was never collected or deleted). The proposal itself is still stored.
+`cancel_job()` (AJAX `ogm_gpdm_ai_cancel`) cancels background jobs only, and
+the provider's answer counts: WP_Error or non-2xx (409 excepted) → error,
+run unchanged. OpenAI → `forget_job()` + run closed. Anthropic deletes a
+batch only once it has ended → status keeps `job`, gains `canceling: 1` and a
+note; `check_job()` closes the run and `forget_job()`s when the ended batch
+reports `canceled` (or stores the proposal if it had already finished). The
+status AJAX returns `canceling` so the page drops its Cancel link and keeps
+polling.
+Every `wp_ajax_` handler sends `X-Accel-Expires: 0` via `no_proxy_cache()`
+and every admin-ajax POST carries a JS cache-buster `t` (WordKeeper caches
+admin-ajax POSTs by URL+body; `tests/unit.php` checks both mechanically —
+Refresh models lacked them until 1.13.3).
 
 **Contrast check (1.10.0)** — `assets/admin/gp-dark-mode-audit.js` (engine,
 `window.OGM_GPDM_AUDIT.run(pages)`) + `includes/class-ogm-gpdm-audit.php`
@@ -312,7 +507,11 @@ proposal diff/Apply/backup flow (provider "Pasted", model "Claude in Chrome").
 Model dropdowns: per-provider seed lists; "Refresh models" AJAX pulls
 `/v1/models`, filters chat-capable families, ranks most-capable-first
 (fable > opus > sonnet > haiku; o-series/gpt scoring), collapses dated
-snapshots, caps at 12, caches in `ogm_gpdm_ai_models`.
+snapshots, caps at 12, caches in `ogm_gpdm_ai_models`. A model id belongs
+to one provider: the provider dropdown remembers the model picked under each
+and gives the newly shown provider its own (else its default), and
+`sanitize_settings()` drops a `claude-` id saved under OpenAI or a
+`gpt-`/`chatgpt-`/o-series id under Anthropic (1.13.3).
 
 ## 6. AI Context Bundle
 
@@ -337,6 +536,9 @@ CSS output is disabled and when GP is not the active theme).
   for; legacy field removed.
 - pre-1.5 (no `enable_ai_css`): flag added; `custom_css` stays as Manual
   (4b) untouched; stale old-semantics proposal/backup options deleted.
+- every request (1.14.0): `note_version()` compares `ogm_gpdm_version` with
+  `OGM_GPDM_VERSION` and, after an update, queues the update notice; it
+  never changes a setting (invariant 13).
 
 ## 8. Settings UI (1.5.0)
 
@@ -346,6 +548,19 @@ Tabbed, one tab per layer in cascade order + Settings:
 review-instructions textarea deliberately has NO name attribute (it travels
 only with the AJAX start, never through the settings form). Completion never
 auto-reloads (it would destroy unsaved form edits) — it offers a link.
+
+**Brand (1.13.2).** "Velvet Moon" kit (master in
+`~/gpdarkmode-site/brand/GP-Dark-Mode-Brand-Kit/`, compact copies from its
+`make-assets.mjs`). The header's h1 is the horizontal logo,
+`assets/img/logo.svg` at 260 × 36 (the kit's minimum is 240 px wide; lettering
+outlined, so no web font), alt "GP Dark Mode", tagline kept. Admin colours
+are custom properties on `.ogm-gpdm-screen`: plum `#492743` (buttons, focus,
+active tab), twilight `#795077` (small accent text, links, the on-dot),
+lavender `#AB83BD` (rules and the active tab's top edge only; 3.1:1 on white,
+never text), pale lilac `#F3E7F6` (tints), night `#302033` (hovers and the
+progress bar's fill). Success notes stay WordPress green `#008a20`; the
+Danger Zone stays red. Admin only: the front-end toggle and tokens are the
+site's, untouched by the brand.
 
 ## 9. Testing
 
@@ -370,7 +585,32 @@ auto-reloads (it would destroy unsaved form edits) — it offers a link.
   served by `php -S`. 1.13.1 adds `gp-outside.html`: the real framework
   stylesheet, GP's field rules and the generated palette for GP's default
   colors, with fields in the header, content and footer. Skipped when no
-  Chrome/Chromium is found (`CHROME=/path` picks one).
+  Chrome/Chromium is found (`CHROME=/path` picks one). 1.14.0 adds
+  `tests/fixtures/balance/containment.php`: 16 kinds of broken layer, each
+  in its own `<style>` followed by a marker rule, printed raw (the control:
+  each must swallow the marker), closed, minified and minified + closed.
+  1.15.0 adds `tests/fixtures/text-size/harness.html`, which loads
+  `page.php` (the plugin's own head script, inline stylesheet and buttons,
+  with theme rules copied from the reference site printed after them) once
+  per scenario: new reader, each click, the dark toggle, a saved size
+  applied before `<body>`, cookie only, a junk value, and localStorage
+  refusing writes. It measures computed font sizes (post text 18 → 20.7 →
+  23.4 px; headings, the ad slot, share buttons, block-wrapper text and
+  images unchanged), storage, `aria-pressed` in both menu-bar copies, and
+  the buttons' paint against the theme's `button` rules.
+- Text size (1.15.0): `unit.php` parses `text-size.css` (one font-size
+  rule, only under a chosen size, selectors above (0,2,2), the scaled
+  element list, no zoom, button rules above (0,1,1)); `smoke.php` checks
+  off = nothing printed, on = only the stylesheet added to the printed CSS,
+  the head script, the menu-bar placement and priority, singular / front
+  page / filter, the script enqueue, both shortcodes, the non-GP path and
+  export/import (an older file keeps the site's value).
+- Golden output (1.14.0, in `smoke.php`): `tests/golden-scenarios.php`
+  defines two frozen sites (GeneratePress with gp-chrome and revcontent;
+  non-GP with every module, the palette and the accent menu), and the
+  printed CSS must equal `tests/fixtures/golden-{gp,plain}.css`. After a
+  deliberate change: add a `visible_changes()` entry, then
+  `UPDATE_GOLDEN=1 php tests/smoke.php`.
 
 Every confirmed finding from an adversarial review round gets a regression
 test named for it. The optional child-theme reference fixture at
@@ -383,12 +623,19 @@ gp-dark-mode.php                     Main class (settings, layers, tabs UI, hand
 includes/class-ogm-gpdm-bundle.php   AI Context Bundle assembler
 includes/class-ogm-gpdm-palette.php  Layer-2 generated palette (color math)
 includes/class-ogm-gpdm-ai.php       BYOK AI review (providers, models, proposal lifecycle)
+includes/class-ogm-gpdm-css.php      Minifier, completeness + balance walker (close_open)
+includes/class-ogm-gpdm-audit.php    Contrast check: stored results, report, Chrome prompt
+includes/class-ogm-gpdm-transfer.php Export / Import / Undo
 assets/css/gp-dark-mode.css          Layer 1 framework
 assets/css/modules/*.css             Layer 3 integration modules
+assets/css/text-size.css             Reader text size (1.15.0; printed only when on)
 tests/fixtures/theme-manual-css.css    reference-site residue (fixture, not shipped)
-assets/js/dark-mode-toggle.js        Front-end toggle behavior
+assets/js/dark-mode-toggle.js        Front-end toggle + text size buttons behavior
 blocks/toggle/                       Dark Mode Toggle block (block.json, index.js, index.asset.php, editor.css)
 assets/admin/gp-dark-mode-admin.*    Settings-page CSS/JS (tabs, models, review polling)
-tests/                               run.sh + unit/coverage/smoke/browser + fixtures (fixtures/audit: contrast-check page + harness)
+assets/img/logo.svg                  Settings-page header logo (brand kit, compacted)
+tests/                               run.sh + unit/coverage/smoke/browser + fixtures (fixtures/audit: contrast-check page + harness;
+                                     fixtures/balance: containment page; fixtures/text-size: post page + harness;
+                                     golden-scenarios.php + fixtures/golden-*.css)
 uninstall.php                        Full cleanup, multisite-aware
 ```

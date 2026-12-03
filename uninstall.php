@@ -24,6 +24,9 @@ function ogm_gpdm_uninstall_delete_options() {
 	delete_option( 'ogm_gpdm_ai_host_capped' );
 	delete_option( 'ogm_gpdm_audit' );
 	delete_option( 'ogm_gpdm_import_backup' );
+	delete_option( 'ogm_gpdm_ai_plain_models' );
+	delete_option( 'ogm_gpdm_version' );
+	delete_option( 'ogm_gpdm_upgrade_notice' );
 }
 
 if ( is_multisite() ) {

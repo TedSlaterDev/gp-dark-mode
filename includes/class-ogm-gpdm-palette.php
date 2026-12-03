@@ -570,7 +570,11 @@ final class OGM_GPDM_Palette {
 	 */
 	const GP_SURFACES = array(
 		'top_bar_background_color'        => array( '.top-bar', 'var(--surface)' ),
-		'header_background_color'         => array( '.site-header', 'var(--surface)' ),
+		// A GP Premium Header Element set to "Merge with content" wraps the
+		// header in .header-wrap and makes it transparent over the page hero:
+		// leave that one alone. :where() adds no specificity, so the owner's
+		// Manual CSS still overrides this rule exactly as before (1.13.3).
+		'header_background_color'         => array( '.site-header:not(:where(.header-wrap .site-header))', 'var(--surface)' ),
 		'navigation_background_color'     => array( '.main-navigation, .main-navigation .menu-toggle', 'var(--surface)' ),
 		'subnavigation_background_color'  => array( '.main-navigation ul ul', 'var(--surface-2)' ),
 		'content_background_color'        => array( '.separate-containers .inside-article, .separate-containers .comments-area, .separate-containers .page-header, .one-container .container, .separate-containers .paging-navigation, .inside-page-header', 'var(--surface)' ),
@@ -659,11 +663,29 @@ final class OGM_GPDM_Palette {
 			}
 			$value = $by_slug[ $slug ];
 		}
+		// See-through isn't a surface: parse_color() drops alpha, and painting
+		// rgba(255,255,255,0) solid would hide what's behind it (1.13.3).
+		if ( self::alpha_below_one( $value ) ) {
+			return false;
+		}
 		$rgb = self::parse_color( $value );
 		if ( null === $rgb ) {
 			return false;
 		}
 		return self::relative_luminance( sprintf( '#%02x%02x%02x', $rgb[0], $rgb[1], $rgb[2] ) ) >= self::LIGHT_SURFACE;
+	}
+
+	/** Whether an rgb()/rgba()/hsl()/hsla() value has an alpha below 1. */
+	private static function alpha_below_one( $value ) {
+		if ( ! preg_match( '~^(?:rgb|hsl)a?\((.*)\)$~i', trim( (string) $value ), $m ) ) {
+			return false;
+		}
+		$parts = preg_split( '~\s*[,/]\s*|\s+~', trim( $m[1] ) );
+		if ( count( $parts ) < 4 ) {
+			return false;
+		}
+		$alpha = '%' === substr( $parts[3], -1 ) ? (float) $parts[3] / 100 : (float) $parts[3];
+		return $alpha < 1;
 	}
 
 	/**

@@ -127,16 +127,31 @@ final class OGM_GPDM_Transfer {
 			return ( isset( $data[ $key ] ) && is_string( $data[ $key ] ) ) ? $data[ $key ] : null;
 		};
 
+		// 4-byte characters (emoji) become escapes the moment the file is
+		// read (1.14.0): on a utf8mb3 table the preview stash and every write
+		// after it would otherwise be refused whole.
+		require_once OGM_GPDM_DIR . 'includes/class-ogm-gpdm-ai.php';
+		foreach ( $settings as $field => $value ) {
+			if ( is_string( $value ) ) {
+				$settings[ $field ] = OGM_GPDM_AI::storable_text( $value );
+			}
+		}
+		$css = function ( $key ) use ( $text ) {
+			$value = $text( $key );
+			return null === $value ? null : OGM_GPDM_AI::storable_css( $value );
+		};
+		$instructions = $text( 'ai_instructions' );
+
 		return array(
 			'version'           => is_string( $text( 'version' ) ) ? sanitize_text_field( $text( 'version' ) ) : '',
 			'exported_at'       => is_string( $text( 'exported_at' ) ) ? sanitize_text_field( $text( 'exported_at' ) ) : '',
 			'site'              => is_string( $text( 'site' ) ) ? esc_url_raw( $text( 'site' ) ) : '',
 			'includes_api_keys' => $keys_included,
 			'settings'          => $settings,
-			'manual_css'        => $text( 'manual_css' ),
-			'generated_css'     => $text( 'generated_css' ),
-			'ai_css'            => $text( 'ai_css' ),
-			'ai_instructions'   => $text( 'ai_instructions' ),
+			'manual_css'        => $css( 'manual_css' ),
+			'generated_css'     => $css( 'generated_css' ),
+			'ai_css'            => $css( 'ai_css' ),
+			'ai_instructions'   => null === $instructions ? null : OGM_GPDM_AI::storable_text( $instructions ),
 		);
 	}
 
@@ -150,6 +165,7 @@ final class OGM_GPDM_Transfer {
 			'default_theme'     => __( 'Default theme', 'gp-dark-mode' ),
 			'respect_system'    => __( 'Match the visitor’s system setting', 'gp-dark-mode' ),
 			'show_toggle'       => __( 'Toggle in the menu bar', 'gp-dark-mode' ),
+			'text_size'         => __( 'Text size buttons', 'gp-dark-mode' ),
 			'accent_nav'        => __( 'Dark nav accent', 'gp-dark-mode' ),
 			'enable_generated'  => __( 'Generated palette on', 'gp-dark-mode' ),
 			'enable_ai_css'     => __( 'AI stylesheet on', 'gp-dark-mode' ),
@@ -163,7 +179,7 @@ final class OGM_GPDM_Transfer {
 
 	/** A setting value as the preview shows it. */
 	private static function show_value( $key, $value ) {
-		if ( in_array( $key, array( 'respect_system', 'show_toggle', 'accent_nav', 'enable_generated', 'enable_ai_css', 'enable_custom_css' ), true ) ) {
+		if ( in_array( $key, array( 'respect_system', 'show_toggle', 'text_size', 'accent_nav', 'enable_generated', 'enable_ai_css', 'enable_custom_css' ), true ) ) {
 			return empty( $value ) ? __( 'Off', 'gp-dark-mode' ) : __( 'On', 'gp-dark-mode' );
 		}
 		if ( '' === (string) $value ) {
@@ -245,6 +261,16 @@ final class OGM_GPDM_Transfer {
 			$out['notes'][] = __( 'The file includes API keys: they will replace this site’s keys (an empty one in the file leaves this site’s key alone).', 'gp-dark-mode' );
 		} else {
 			$out['notes'][] = __( 'The file has no API keys, so this site’s keys stay as they are.', 'gp-dark-mode' );
+		}
+		// A layer that leaves something open still imports — the front end
+		// closes each layer off where it ends — but say so (1.14.0).
+		require_once OGM_GPDM_DIR . 'includes/class-ogm-gpdm-css.php';
+		foreach ( $layers as $key => $layer ) {
+			$issue = null !== $import[ $key ] ? OGM_GPDM_CSS::balance( $import[ $key ] )['issue'] : null;
+			if ( null !== $issue ) {
+				/* translators: 1: stylesheet name, 2: the problem. */
+				$out['notes'][] = sprintf( __( 'The file’s %1$s has a problem: %2$s', 'gp-dark-mode' ), $layer[0], OGM_GP_Dark_Mode::balance_message( $issue, __( 'It imports as it is, and visitors get it closed off where it ends, so the other stylesheets are safe.', 'gp-dark-mode' ) ) );
+			}
 		}
 		if ( null !== $import['generated_css'] && '' !== trim( $import['generated_css'] ) && class_exists( 'OGM_GPDM_Palette' ) ) {
 			$here = OGM_GPDM_Palette::generate();
@@ -331,32 +357,50 @@ final class OGM_GPDM_Transfer {
 	/**
 	 * Write a state: settings through the plugin's own sanitizer (so
 	 * nothing invalid lands, and a missing key field keeps this site's key),
-	 * the stylesheets through sanitize_css.
+	 * the stylesheets through sanitize_css. Every write is checked (1.14.0).
+	 *
+	 * @return string[] What the database refused to save (empty when all landed).
 	 */
 	private static function write( OGM_GP_Dark_Mode $plugin, array $settings_input, $generated, $ai_css, $instructions ) {
 		require_once OGM_GPDM_DIR . 'includes/class-ogm-gpdm-ai.php';
+		unset( $settings_input['ai_instructions'] ); // Written below, where the result can be checked.
+		$failed = array();
+
+		// write_settings() stores $clean as it is: a second pass of the hooked
+		// sanitizer would read a key field just cleared to '' as "keep the
+		// stored key" — so Undo kept a key the import brought in (1.13.3).
+		if ( is_wp_error( $plugin->write_settings( $plugin->sanitize_settings( $settings_input ) ) ) ) {
+			$failed[] = __( 'the settings and Manual CSS', 'gp-dark-mode' );
+		}
+		if ( null !== $generated && is_wp_error( OGM_GP_Dark_Mode::save_option( OGM_GP_Dark_Mode::GEN_KEY, OGM_GPDM_AI::storable_css( OGM_GP_Dark_Mode::sanitize_css( $generated ) ), true ) ) ) {
+			$failed[] = __( 'the generated palette', 'gp-dark-mode' );
+		}
+		if ( null !== $ai_css && is_wp_error( OGM_GP_Dark_Mode::save_option( OGM_GPDM_AI::AI_CSS_KEY, OGM_GPDM_AI::storable_css( OGM_GP_Dark_Mode::sanitize_css( $ai_css ) ), true ) ) ) {
+			$failed[] = __( 'the AI stylesheet', 'gp-dark-mode' );
+		}
 		if ( null !== $instructions ) {
-			$settings_input['ai_instructions'] = $instructions; // sanitize_settings() stores it in its own option.
-		}
-		$clean = $plugin->sanitize_settings( $settings_input );
-		update_option( OGM_GP_Dark_Mode::OPT_KEY, $clean );
-		if ( null !== $generated ) {
-			update_option( OGM_GP_Dark_Mode::GEN_KEY, OGM_GP_Dark_Mode::sanitize_css( $generated ), true );
-		}
-		if ( null !== $ai_css ) {
-			update_option( OGM_GPDM_AI::AI_CSS_KEY, OGM_GP_Dark_Mode::sanitize_css( $ai_css ), true );
+			$text = sanitize_textarea_field( (string) $instructions );
+			$text = function_exists( 'mb_substr' ) ? mb_substr( $text, 0, 4000 ) : substr( $text, 0, 4000 );
+			if ( is_wp_error( OGM_GP_Dark_Mode::save_option( OGM_GPDM_AI::INSTRUCTIONS_KEY, OGM_GPDM_AI::storable_text( $text ), false ) ) ) {
+				$failed[] = __( 'the review instructions', 'gp-dark-mode' );
+			}
 		}
 		$plugin->flush_settings_cache();
+		return $failed;
 	}
 
 	/**
 	 * Apply an import: snapshot this site, then write the file's state over
 	 * it. Settings the file doesn't carry (and modules unknown to the
 	 * exporting version) keep this site's values.
+	 *
+	 * @return true|WP_Error
 	 */
 	public static function apply( OGM_GP_Dark_Mode $plugin, array $import ) {
 		$snapshot = self::snapshot( $plugin, '' !== $import['site'] ? $import['site'] : __( 'an export file', 'gp-dark-mode' ) );
-		update_option( self::BACKUP_KEY, $snapshot, false );
+		if ( is_wp_error( OGM_GP_Dark_Mode::save_option( self::BACKUP_KEY, $snapshot, false ) ) ) {
+			return new WP_Error( 'ogm_gpdm_import_backup_failed', __( 'Nothing was imported: the database refused to save this site’s current settings, which Undo needs. If it keeps happening, check the site’s database error log.', 'gp-dark-mode' ) );
+		}
 
 		$current = $snapshot['settings'];
 		$input   = array_merge( OGM_GP_Dark_Mode::defaults(), $current, $import['settings'] );
@@ -381,7 +425,14 @@ final class OGM_GPDM_Transfer {
 			unset( $input['custom_css'] );
 		}
 
-		self::write( $plugin, $input, $import['generated_css'], $import['ai_css'], $import['ai_instructions'] );
+		$failed = self::write( $plugin, $input, $import['generated_css'], $import['ai_css'], $import['ai_instructions'] );
+		if ( ! empty( $failed ) ) {
+			return new WP_Error(
+				'ogm_gpdm_import_write_failed',
+				/* translators: %s: list of what wasn't saved. */
+				sprintf( __( 'Part of the import didn’t save: the database refused %s. Undo the import to put everything back, or try again.', 'gp-dark-mode' ), implode( ', ', $failed ) )
+			);
+		}
 		return true;
 	}
 
@@ -410,7 +461,15 @@ final class OGM_GPDM_Transfer {
 			}
 		}
 		$input['custom_css'] = isset( $b['settings']['custom_css'] ) && is_string( $b['settings']['custom_css'] ) ? $b['settings']['custom_css'] : '';
-		self::write( $plugin, $input, $b['generated_css'], $b['ai_css'], $b['ai_instructions'] );
+		$failed = self::write( $plugin, $input, $b['generated_css'], $b['ai_css'], $b['ai_instructions'] );
+		if ( ! empty( $failed ) ) {
+			// The backup stays, so Undo can be tried again.
+			return new WP_Error(
+				'ogm_gpdm_import_write_failed',
+				/* translators: %s: list of what wasn't saved. */
+				sprintf( __( 'Part of the undo didn’t save: the database refused %s. Try Undo again.', 'gp-dark-mode' ), implode( ', ', $failed ) )
+			);
+		}
 		delete_option( self::BACKUP_KEY );
 		return true;
 	}

@@ -285,7 +285,17 @@
 			parts.unshift( tag + ( classes.length ? '.' + classes.join( '.' ) : '' ) );
 			node = node.parentElement;
 		}
-		return parts.join( ' ' ).slice( 0, 200 );
+		return cut( parts.join( ' ' ), 200 );
+	}
+
+	/**
+	 * The first n UTF-16 units of s, never ending on half of a character
+	 * outside the BMP (an emoji): a lone surrogate made the whole check
+	 * unreadable to the server (1.14.0).
+	 */
+	function cut( s, n ) {
+		s = String( s ).slice( 0, n );
+		return /[\uD800-\uDBFF]$/.test( s ) ? s.slice( 0, -1 ) : s;
 	}
 
 	function isLarge( cs ) {
@@ -323,7 +333,7 @@
 
 	function sampleText( el ) {
 		var t = ( el.value !== undefined && el.tagName !== 'BUTTON' && el.tagName !== 'LI' ) ? ( el.value || el.getAttribute( 'placeholder' ) || '' ) : el.textContent;
-		return ( t || '' ).replace( /\s+/g, ' ' ).trim().slice( 0, 60 );
+		return cut( ( t || '' ).replace( /\s+/g, ' ' ).trim(), 60 );
 	}
 
 	/** Measure one element's text: {ratio, need, fg, bg, overImage} or null when invisible. */
@@ -363,7 +373,7 @@
 	/** What a field is for, for the report: placeholder, label or name, never its value. */
 	function fieldSample( el ) {
 		var t = el.getAttribute( 'placeholder' ) || el.getAttribute( 'aria-label' ) || el.getAttribute( 'name' ) || el.tagName.toLowerCase();
-		return String( t ).replace( /\s+/g, ' ' ).trim().slice( 0, 60 );
+		return cut( String( t ).replace( /\s+/g, ' ' ).trim(), 60 );
 	}
 
 	/**
@@ -715,7 +725,7 @@
 			}
 			return checkDocument( frame, page );
 		} ).catch( function ( e ) {
-			return { url: page.url, label: page.label, ok: false, error: String( ( e && e.message ) || e ).slice( 0, 150 ) };
+			return { url: page.url, label: page.label, ok: false, error: cut( String( ( e && e.message ) || e ), 150 ) };
 		} ).then( function ( result ) {
 			if ( frame && frame.parentNode ) {
 				frame.parentNode.removeChild( frame );

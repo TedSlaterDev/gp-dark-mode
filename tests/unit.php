@@ -119,7 +119,7 @@ check( 'rumble module: dark-scoped iframe backing plate', false !== strpos( $rmb
 // next module in the concatenated blob). After stripping well-formed
 // comments, no shipped CSS file may contain a stray comment delimiter.
 foreach ( array_merge(
-	array( dirname( __DIR__ ) . '/assets/css/gp-dark-mode.css' ),
+	array( dirname( __DIR__ ) . '/assets/css/gp-dark-mode.css', dirname( __DIR__ ) . '/assets/css/text-size.css' ),
 	glob( dirname( __DIR__ ) . '/assets/css/modules/*.css' )
 ) as $css_file ) {
 	$stripped = preg_replace( '~/\*.*?\*/~s', '', file_get_contents( $css_file ) );
@@ -171,7 +171,7 @@ function gpdm_self_refs( $css ) {
 check( 'self-ref: catches the pre-1.12.1 framework line', array( '--accent' ) === gpdm_self_refs( ":root {\n\t--dm-accent: #1d428a;\n\t--accent: var(--accent, #1d428a);\n}" ) );
 check( 'self-ref: catches it inside a nested fallback and minified', array( '--link' ) === gpdm_self_refs( 'html[data-theme="dark"]{--bg:#000;--link:var(--dm-link,var(--link))}' ) );
 check( 'self-ref: other variables, longer names and comments are fine', array() === gpdm_self_refs( ":root { --accent: var(--accent-2); --a: var(--b, #fff); /* --c: var(--c); */ }\n.x { color: var(--accent); }" ) );
-$self_ref_files = array_merge( array( dirname( __DIR__ ) . '/assets/css/gp-dark-mode.css' ), glob( dirname( __DIR__ ) . '/assets/css/modules/*.css' ) );
+$self_ref_files = array_merge( array( dirname( __DIR__ ) . '/assets/css/gp-dark-mode.css', dirname( __DIR__ ) . '/assets/css/text-size.css' ), glob( dirname( __DIR__ ) . '/assets/css/modules/*.css' ) );
 check( 'self-ref: scanning the framework + every module (not a vacuous pass)', count( $self_ref_files ) > 5 );
 foreach ( $self_ref_files as $css_file ) {
 	$refs = gpdm_self_refs( file_get_contents( $css_file ) );
@@ -354,6 +354,25 @@ check( 'minify: media query', '@media (max-width:768px){.a{display:none}}' === O
 check( 'minify: content string with spaces and braces survives', ".a::before{content:\"a ; } b\"}" === OGM_GPDM_CSS::minify( ".a::before { content: \"a ; } b\"; }" ) );
 check( 'minify: unterminated comment left alone (no crash)', is_string( OGM_GPDM_CSS::minify( '.a{color:red} /* open' ) ) );
 check( 'minify: empty in, empty out', '' === OGM_GPDM_CSS::minify( "  \n " ) );
+// 1.13.3: a quoted string past ~8 KB (an inline SVG data URI) overflowed the
+// PCRE JIT stack, preg_* returned null and minify() returned '' — the whole
+// stylesheet, framework included, vanished from every page.
+foreach ( array( 9000, 60000 ) as $n ) {
+	$long = OGM_GPDM_CSS::minify( ".a { color: red; }\n.b{background:url(\"data:image/svg+xml;utf8," . str_repeat( 'x', $n ) . "\")}\n.c { color: blue; }" );
+	check( "minify: a {$n}-byte quoted string keeps the sheet and is still minified", 0 === strpos( $long, '.a{color:red}.b{' ) && '.c{color:blue}' === substr( $long, -14 ) && false !== strpos( $long, str_repeat( 'x', $n ) ) );
+}
+check( 'minify: a long single-quoted string with escapes survives', '.d::after{content:\'' . str_repeat( 'a\\\'', 5000 ) . '\'}' === OGM_GPDM_CSS::minify( ".d::after { content: '" . str_repeat( 'a\\\'', 5000 ) . "'; }" ) );
+check( 'minify: falls back to the unminified sheet when PCRE gives up', ( function () {
+	$old = ini_get( 'pcre.backtrack_limit' );
+	$jit = ini_get( 'pcre.jit' );
+	ini_set( 'pcre.jit', '0' );
+	ini_set( 'pcre.backtrack_limit', '1' );
+	$in  = ".a { color : red ; }\n/* note */ .b { color: blue; }";
+	$out = OGM_GPDM_CSS::minify( $in );
+	ini_set( 'pcre.backtrack_limit', $old );
+	ini_set( 'pcre.jit', $jit );
+	return '' !== $out && false !== strpos( $out, 'color' ) && false !== strpos( $out, '.b' );
+} )() );
 $fw_min = OGM_GPDM_CSS::minify( $fw );
 check( 'minify: framework shrinks by >40%', strlen( $fw_min ) < strlen( $fw ) * 0.6 );
 echo 'minify: framework ' . strlen( $fw ) . ' bytes -> ' . strlen( $fw_min ) . " bytes\n";
@@ -689,6 +708,28 @@ check( 'ai: untagged fence accepted', null !== $r && false !== strpos( $r['css']
 $r = OGM_GPDM_AI::extract_css( 'html[data-theme="dark"] .raw { color: #fff; }' );
 check( 'ai: unfenced raw css accepted', null !== $r && false !== strpos( $r['css'], '.raw' ) );
 
+// 1.13.3: unfenced text must be complete CSS; leading prose becomes the notes.
+$rendered = "I tested these live on the homepage.\n- Header: the logo plate keeps its white.\n- Footer links lightened.\n\n/* Footer */\nhtml[data-theme=\"dark\"] .site-footer a,\nhtml[data-theme=\"dark\"] .site-info a {\n\tcolor: #ddd;\n}\n@media (max-width: 768px) {\n\thtml[data-theme=\"dark\"] .x { color: #fff; }\n}";
+$r = OGM_GPDM_AI::extract_css( $rendered );
+check( 'ai: unfenced reply — leading prose split into the notes', null !== $r && 0 === strpos( $r['css'], '/* Footer */' ) && false !== strpos( $r['notes'], 'logo plate' ) && false === strpos( $r['css'], 'tested these' ) );
+check( 'ai: unfenced reply — a multi-line selector list stays whole', null !== $r && false !== strpos( $r['css'], "html[data-theme=\"dark\"] .site-footer a,\nhtml[data-theme=\"dark\"] .site-info a {" ) );
+check( 'ai: unfenced, cut off mid-rule → rejected', null === OGM_GPDM_AI::extract_css( "html[data-theme=\"dark\"] .a { color: #fff; }\nhtml[data-theme=\"dark\"] .b { color:" ) );
+check( 'ai: unfenced, trailing prose → rejected', null === OGM_GPDM_AI::extract_css( "html[data-theme=\"dark\"] .a { color: #fff; }\nLet me know if you want more." ) );
+
+// ---- OGM_GPDM_CSS::is_complete / split_leading_prose (1.13.3) ----
+check( 'complete: a whole sheet', OGM_GPDM_CSS::is_complete( ".a{color:red}\n@media (x){.b{c:d}}\n/* end */" ) );
+check( 'complete: braces in strings and comments don\'t count', OGM_GPDM_CSS::is_complete( ".a::after{content:\"}{\"}/* { */.b{content:'\\'}'}" ) );
+check( 'complete: open block', ! OGM_GPDM_CSS::is_complete( '.a{color:red' ) );
+check( 'complete: stray closer', ! OGM_GPDM_CSS::is_complete( '.a{color:red}}' ) );
+check( 'complete: open comment', ! OGM_GPDM_CSS::is_complete( '.a{color:red} /* note' ) );
+check( 'complete: open string', ! OGM_GPDM_CSS::is_complete( ".a::after{content:\"x}\n.b{c:d}" ) );
+check( 'complete: ends mid-declaration outside a block', ! OGM_GPDM_CSS::is_complete( '.a{color:red} .b' ) );
+check( 'complete: empty is not a sheet', ! OGM_GPDM_CSS::is_complete( "  \n" ) );
+$sp = OGM_GPDM_CSS::split_leading_prose( "Notes here.\n\n.a,\n.b { color: red; }" );
+check( 'split: prose before the first rule, selector list kept', 'Notes here.' === $sp['notes'] && ".a,\n.b { color: red; }" === $sp['css'] );
+$sp = OGM_GPDM_CSS::split_leading_prose( "Only words, no rules." );
+check( 'split: no CSS at all', '' === $sp['css'] );
+
 // ---- model ranking (Editorial QA pattern) ----
 
 $ranked = OGM_GPDM_AI::rank_anthropic_models( array( 'claude-haiku-4-5', 'claude-opus-4-6', 'claude-opus-5', 'claude-sonnet-5', 'claude-fable-5', 'claude-opus-4-6' ) );
@@ -756,6 +797,20 @@ $odd = OGM_GPDM_Palette::gp_surfaces_css( array( 'header_background_color' => 'l
 check( 'gp surfaces: gradients, unknown slugs and empty values skipped; var() fallbacks resolved', false === strpos( $odd, '.site-header' ) && false === strpos( $odd, '.site-info' ) && false !== strpos( $odd, '.footer-widgets' ) && false === strpos( $odd, 'inside-article' ) );
 check( 'gp surfaces: no settings → nothing', '' === OGM_GPDM_Palette::gp_surfaces_css( array(), $gp_colors ) );
 
+// 1.13.3: a GP Premium Header Element set to "Merge with content" wraps the
+// header in .header-wrap and makes it transparent over the page hero. The
+// surface rule must skip it — without raising its own specificity, so the
+// owner's Manual CSS still overrides the header the way it did.
+$white = OGM_GPDM_Palette::gp_surfaces_css( array( 'header_background_color' => '#ffffff' ), $gp_colors );
+check( 'gp surfaces: a merged (transparent) header is excluded at unchanged specificity', false !== strpos( $white, 'html[data-theme="dark"] .site-header:not(:where(.header-wrap .site-header))' ) );
+// A see-through setting isn't a light surface: painting it would hide what's behind.
+foreach ( array( 'rgba(255,255,255,0)', 'rgba(255, 255, 255, .5)', 'rgb(255 255 255 / 0)', 'rgb(255 255 255 / 40%)', '#ffffff00', '#fff8' ) as $see_through ) {
+	check( "gp surfaces: see-through '$see_through' is left alone", false === strpos( OGM_GPDM_Palette::gp_surfaces_css( array( 'header_background_color' => $see_through ), $gp_colors ), '.site-header' ) );
+}
+foreach ( array( 'rgba(255,255,255,1)', 'rgb(255 255 255 / 100%)', 'rgba(250, 250, 250, 1.0)' ) as $opaque ) {
+	check( "gp surfaces: opaque '$opaque' is still darkened", false !== strpos( OGM_GPDM_Palette::gp_surfaces_css( array( 'header_background_color' => $opaque ), $gp_colors ), '.site-header' ) );
+}
+
 // Generated CSS (tokens + GP surfaces) must not self-reference either.
 $gen_css = $vanilla . $brand . $odd;
 foreach ( array( $t, $near, $one, $none ) as $tok ) {
@@ -779,6 +834,167 @@ check( 'ai: empty response rejected', null === OGM_GPDM_AI::extract_css( '' ) );
 // unfenced-CSS branch (that would store prose + half a stylesheet).
 $r = OGM_GPDM_AI::extract_css( "- notes about the fix\n\n```css\nhtml[data-theme=\"dark\"] .a { color: #fff; }\nhtml[data-theme=\"dark\"] .b { background" );
 check( 'ai: unclosed fence (truncated reply) rejected', null === $r );
+
+// 1.13.3: some hosts' nginx caches admin-ajax POSTs by URL + body and
+// ignores no-store (WordKeeper: 15 minutes). Every AJAX handler must send
+// the no-cache headers and every admin-ajax POST must carry a cache-buster.
+$main_php = file_get_contents( dirname( __DIR__ ) . '/gp-dark-mode.php' );
+preg_match_all( "~add_action\(\s*'wp_ajax_(\w+)',\s*array\(\s*\\\$this,\s*'(\w+)'\s*\)~", $main_php, $ajax_hooks, PREG_SET_ORDER );
+$uncached = array();
+foreach ( $ajax_hooks as $hook ) {
+	preg_match( '~function ' . $hook[2] . '\(.*?\n\t\}\n~s', $main_php, $body );
+	if ( ! isset( $body[0] ) || false === strpos( $body[0], 'self::no_proxy_cache()' ) ) {
+		$uncached[] = $hook[2];
+	}
+}
+check( 'ajax: every wp_ajax_ handler sends the no-cache headers', count( $ajax_hooks ) >= 9 && array() === $uncached, implode( ', ', $uncached ) );
+$admin_js = file_get_contents( dirname( __DIR__ ) . '/assets/admin/gp-dark-mode-admin.js' );
+preg_match_all( '~\$\.post\(\s*ajaxurl,\s*\{(.{0,600}?)\}\s*\)~s', $admin_js, $posts );
+$no_buster = array();
+foreach ( $posts[1] as $post_body ) {
+	if ( false === strpos( $post_body, 't: Date.now()' ) ) {
+		$no_buster[] = preg_match( "~action:\s*'(\w+)'~", $post_body, $act ) ? $act[1] : substr( trim( $post_body ), 0, 40 );
+	}
+}
+check( 'ajax: every admin-ajax POST carries a cache-buster', count( $posts[1] ) >= 9 && array() === $no_buster, implode( ', ', $no_buster ) );
+
+// ---- 1.14.0: OGM_GPDM_CSS::balance / close_open ----
+// What each layer leaves open at its end, read the way a browser reads it.
+// [ css, expected tail, expected issue ('' = none), expected line ].
+$balance_cases = array(
+	'whole sheet'                         => array( ".a{color:red}\n@media (x){.b{c:d}}\n/* end */", '', '', 0 ),
+	'@import with a semicolon'            => array( '@import url(foo.css);', '', '', 0 ),
+	'braces in strings and comments'      => array( ".a::after{content:\"}{\"}/* { */.b{content:'\\'}'}", '', '', 0 ),
+	'unquoted url() holds braces/quotes'  => array( '.a{background:url(data:image/svg+xml;utf8,<svg>{}"\'</svg>)}', '', '', 0 ),
+	'a ) inside { } is just a token'      => array( '.a{color:red)}', '', '', 0 ),
+	'escaped brace is part of a name'     => array( '.a\\{{color:red}', '', '', 0 ),
+	'bad string ends at the newline'      => array( ".a{content:\"x\n color:red}", '', '', 0 ),
+	'empty'                               => array( '', '', '', 0 ),
+	'missing brace'                       => array( "\n\n.a{color:red", '}', 'block', 3 ),
+	'missing brace, nested'               => array( "@media (x){\n.b{c:d}", '}', 'block', 1 ),
+	'open comment'                        => array( ".a{color:red}\n/* note", '*/', 'comment', 2 ),
+	'open comment inside a block'         => array( '.a{color:red; /* x', '*/}', 'comment', 1 ),
+	'open string'                         => array( '.a::after{content:"x', '"}', 'string', 1 ),
+	'open string ending in a backslash'   => array( ".a::after{content:'x\\", "\\'}", 'string', 1 ),
+	'open unquoted url'                   => array( '.a{background:url(foo.png', ')}', 'url', 1 ),
+	'unquoted url holding a }'            => array( '.a{background:url(}', ')}', 'url', 1 ),
+	'open quoted url'                     => array( '.a{background:url("x.png', '")}', 'string', 1 ),
+	'open paren'                          => array( '.a{width:calc(100% - 2px', ')}', 'paren', 1 ),
+	'a } inside ( ) is just a token'      => array( '.a{width:calc(1px}', ')}', 'paren', 1 ),
+	'"myurl(" is a function, not url('    => array( '.a{b:myurl(}', ')}', 'paren', 1 ),
+	'open attribute selector'             => array( 'a[href', ']{}', 'bracket', 1 ),
+	'unfinished selector'                 => array( ".a{}\n.b", '{}', 'selector', 2 ),
+	'unfinished at-rule'                  => array( '@import "x.css"', ';', 'at-rule', 1 ),
+	'stray } in the middle'               => array( ".a{}}\n.b{color:red}", '', 'stray', 1 ),
+	'stray } at the end'                  => array( ".a{}\n}", '{}', 'stray', 2 ),
+	'stray ; at the end'                  => array( '.a{};', '{}', 'stray-semi', 1 ),
+	'the "};" typo hides the next rule'   => array( ".a{color:red};\n.b{color:blue}", '', 'stray-semi', 1 ),
+	'@import\'s own ; is not stray'       => array( "@import \"x.css\";\n.b{c:d}", '', '', 0 ),
+	'a ; inside a selector is its own rule' => array( '.a;.b{c:d}', '', '', 0 ),
+);
+foreach ( $balance_cases as $label => $c ) {
+	$b      = OGM_GPDM_CSS::balance( $c[0] );
+	$what   = null === $b['issue'] ? '' : $b['issue']['what'];
+	$line   = null === $b['issue'] ? 0 : $b['issue']['line'];
+	$closed = OGM_GPDM_CSS::close_open( $c[0] );
+	check( "balance: $label", $c[1] === $b['tail'] && $c[2] === $what && $c[3] === $line, json_encode( $b ) );
+	check( "close_open: $label leaves nothing open", '' === OGM_GPDM_CSS::balance( $closed )['tail'] && $c[0] . $c[1] === $closed );
+}
+check( 'balance: CRLF line continuation inside a string', '' === OGM_GPDM_CSS::balance( ".a::after{content:\"x\\\r\ny\"}" )['tail'] );
+check( 'balance: minified layer gets the same tail', '}' === OGM_GPDM_CSS::balance( OGM_GPDM_CSS::minify( ".a {\n  color: red;\n}\n.b {\n  color: blue;\n" ) )['tail'] );
+
+// Every stylesheet the plugin ships is balanced, raw and minified: the
+// output guard only covers the layers a site writes.
+$shipped = array_merge( array( dirname( __DIR__ ) . '/assets/css/gp-dark-mode.css', dirname( __DIR__ ) . '/assets/css/text-size.css' ), glob( dirname( __DIR__ ) . '/assets/css/modules/*.css' ) );
+$unbalanced = array();
+foreach ( $shipped as $file ) {
+	$raw = (string) file_get_contents( $file );
+	if ( null !== OGM_GPDM_CSS::balance( $raw )['issue'] || null !== OGM_GPDM_CSS::balance( OGM_GPDM_CSS::minify( $raw ) )['issue'] ) {
+		$unbalanced[] = basename( $file );
+	}
+}
+check( 'balance: every shipped stylesheet is balanced, raw and minified', count( $shipped ) >= 12 && in_array( 'text-size.css', array_map( 'basename', $shipped ), true ) && array() === $unbalanced, implode( ', ', $unbalanced ) );
+
+// ---- 1.14.0: readable_css undoes storable_css for the Manual box ----
+$moon = ".m::before{content:\"\u{1F319} night\"}";
+check( 'readable_css: round trip of a 4-byte character', $moon === OGM_GPDM_AI::readable_css( OGM_GPDM_AI::storable_css( $moon ) ) && false === strpos( OGM_GPDM_AI::storable_css( $moon ), "\u{1F319}" ) );
+check( 'readable_css: an escaped backslash before the digits is left alone', '.a{content:"\\\\01F319"}' === OGM_GPDM_AI::readable_css( '.a{content:"\\\\01F319"}' ) );
+check( 'readable_css: BMP escapes are not touched', '.a{content:"\\2192"}' === OGM_GPDM_AI::readable_css( '.a{content:"\\2192"}' ) && '.a{content:"\\00FFFF"}' === OGM_GPDM_AI::readable_css( '.a{content:"\\00FFFF"}' ) );
+
+// ---- 1.14.0: effort on Claude by version, not by a list of names ----
+check( 'effort rule: a future Claude 6 takes effort with the 5.x allowances', OGM_GPDM_AI::is_effort_claude( 'claude-opus-6' ) && 'high' === OGM_GPDM_AI::effort_for( 'anthropic', 'claude-opus-6', 'high' ) && 48000 === OGM_GPDM_AI::max_tokens( OGM_GPDM_AI::effort_for( 'anthropic', 'claude-opus-6', 'high' ) ) && 660 === OGM_GPDM_AI::effort_timeout( OGM_GPDM_AI::effort_for( 'anthropic', 'claude-opus-6', 'high' ) ) );
+check( 'effort rule: dated and suffixed ids of new families take it too', OGM_GPDM_AI::is_effort_claude( 'claude-sonnet-7-1-20291201' ) && OGM_GPDM_AI::is_effort_claude( 'claude-fable-5-2' ) );
+check( 'effort rule: the 4.x models that take it still do', OGM_GPDM_AI::is_effort_claude( 'claude-sonnet-4-6' ) && OGM_GPDM_AI::is_effort_claude( 'claude-opus-4-7' ) && OGM_GPDM_AI::is_effort_claude( 'claude-opus-4-8' ) && OGM_GPDM_AI::is_effort_claude( 'claude-opus-4-6-20260115' ) );
+check( 'effort rule: older models still go without it', ! OGM_GPDM_AI::is_effort_claude( 'claude-haiku-4-5' ) && ! OGM_GPDM_AI::is_effort_claude( 'claude-sonnet-4-5' ) && ! OGM_GPDM_AI::is_effort_claude( 'claude-opus-4-1' ) && ! OGM_GPDM_AI::is_effort_claude( 'claude-3-7-sonnet-latest' ) && ! OGM_GPDM_AI::is_effort_claude( 'claude-opus-4-60' ) );
+
+// ---- 1.15.0: reader text size stylesheet ----
+/**
+ * Specificity [ids, classes/attributes/pseudo-classes, elements] of one
+ * simple selector as written in text-size.css: :is() counts its most
+ * specific argument, :not() its argument, pseudo-elements count as elements.
+ */
+function gpdm_spec_list( $sel ) {
+	$spec = array( 0, 0, 0 );
+	// Resolve :is()/:not() first (no nesting in this file).
+	$sel = preg_replace_callback(
+		'~:(is|not)\(([^()]*)\)~',
+		function ( $m ) use ( &$spec ) {
+			$best = array( 0, 0, 0 );
+			foreach ( explode( ',', $m[2] ) as $arg ) {
+				$s = gpdm_spec_list( trim( $arg ) );
+				if ( $s > $best ) {
+					$best = $s;
+				}
+			}
+			for ( $i = 0; $i < 3; $i++ ) {
+				$spec[ $i ] += $best[ $i ];
+			}
+			return ' ';
+		},
+		$sel
+	);
+	$sel      = preg_replace( '~\[[^\]]*\]~', ' [a] ', $sel ); // Attribute selectors (values may hold anything).
+	$spec[0] += preg_match_all( '~#[\w-]+~', $sel );
+	$spec[1] += preg_match_all( '~\.[\w-]+|\[a\]|(?<!:):(?!:)[\w-]+~', $sel );
+	$spec[2] += preg_match_all( '~::[\w-]+|(?:^|[\s>+\~])([a-zA-Z][\w-]*)~', $sel );
+	return $spec;
+}
+check( 'specificity (selector lists): known values', array( 0, 2, 1 ) === gpdm_spec_list( 'body.single .entry-content' ) && array( 0, 2, 2 ) === gpdm_spec_list( 'body.single .entry-content p' ) && array( 0, 3, 1 ) === gpdm_spec_list( ':root[data-text-size="large"] .entry-content > :is(p, ul)' ) && array( 0, 3, 1 ) === gpdm_spec_list( ':root[data-text-size="large"] .entry-content > :is(p, ul, ol, dl, blockquote)' ) && array( 0, 1, 1 ) === gpdm_spec_list( 'button:hover' ) && array( 0, 4, 1 ) === gpdm_spec_list( '.gpdm-text-size button.gpdm-ts-btn:focus:not(:focus-visible)' ) && gpdm_specificity( '#a .b c' ) === gpdm_spec_list( '#a .b c' ) );
+
+$ts      = (string) file_get_contents( dirname( __DIR__ ) . '/assets/css/text-size.css' );
+$ts_code = preg_replace( '~/\*.*?\*/~s', '', $ts );
+preg_match_all( '~([^{}]+)\{([^{}]*)\}~', preg_replace( '~@media[^{]*\{~', '', $ts_code ), $ts_rules, PREG_SET_ORDER );
+check( 'text size: the stylesheet parses into rules', count( $ts_rules ) >= 8 );
+$font_rules = array_filter( $ts_rules, function ( $r ) { return false !== strpos( $r[2], 'font-size' ); } );
+check( 'text size: exactly one rule sets font-size', 1 === count( $font_rules ) );
+// Split on commas outside :is( … ).
+$font_sels = preg_split( '~,(?![^()]*\))~', implode( '', array_map( function ( $r ) { return $r[1]; }, $font_rules ) ) );
+$font_sels = array_map( 'trim', $font_sels );
+check( 'text size: font-size only under a chosen size (Normal changes nothing)', 2 === count( $font_sels ) && 0 === strpos( $font_sels[0], ':root[data-text-size="large"] .entry-content > ' ) && 0 === strpos( $font_sels[1], ':root[data-text-size="larger"] .entry-content > ' ) );
+$ok_spec = true;
+foreach ( $font_sels as $sel ) {
+	$ok_spec = $ok_spec && gpdm_spec_list( $sel ) > array( 0, 2, 2 );
+}
+check( 'text size: post-text selectors outrank theme rules like body.single .entry-content p (0,2,2)', $ok_spec );
+preg_match( '~:is\(([^()]*)\)~', $font_sels[0], $ts_list );
+$scaled = array_map( 'trim', explode( ',', $ts_list[1] ?? '' ) );
+check( 'text size: paragraphs, lists, quotes and tables scale', array() === array_diff( array( 'p', 'ul', 'ol', 'blockquote', 'table' ), $scaled ) );
+check( 'text size: headings, divs (ads, share buttons), media and * never scale', array() === array_intersect( array( 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'div', 'img', 'iframe', 'video', 'ins', 'aside', '*' ), $scaled ) );
+check( 'text size: font-size in em of the post text, through --gpdm-text-scale', false !== strpos( reset( $font_rules )[2], 'calc(var(--gpdm-text-scale) * 1em)' ) );
+check( 'text size: Large is 115%, Larger 130%', 1 === preg_match( '~:root\[data-text-size="large"\]\s*\{\s*--gpdm-text-scale:\s*1\.15;~', $ts_code ) && 1 === preg_match( '~:root\[data-text-size="larger"\]\s*\{\s*--gpdm-text-scale:\s*1\.3;~', $ts_code ) );
+check( 'text size: never zoom or transform (they would scale images and ads)', 0 === preg_match( '~(?<![\w-])(zoom|transform)\s*:~', $ts_code ) && 1 === preg_match( '~text-transform:\s*none~', $ts_code ) );
+$btn_ok = true;
+foreach ( $ts_rules as $r ) {
+	foreach ( preg_split( '~,(?![^()]*\))~', $r[1] ) as $sel ) {
+		if ( false !== strpos( $sel, 'gpdm-ts-btn' ) ) {
+			$btn_ok = $btn_ok && gpdm_spec_list( trim( $sel ) ) > array( 0, 1, 1 );
+		}
+	}
+}
+check( 'text size: every button rule outranks the theme\'s button, button:hover and button:focus (0,1,1)', $btn_ok );
+check( 'text size: the chosen size is marked by a shape (underline), not only a shade', 1 === preg_match( '~\[aria-pressed="true"\]\s*\{[^}]*border-bottom-color:\s*currentColor~', $ts_code ) );
+check( 'text size: keyboard focus ring kept', 1 === preg_match( '~:focus-visible\s*\{[^}]*outline:\s*2px solid currentColor~', $ts_code ) );
+check( 'text size: motion only for readers who allow it', 1 === preg_match( '~@media \(prefers-reduced-motion: no-preference\)\s*\{\s*\.gpdm-text-size button\.gpdm-ts-btn\s*\{\s*transition~', $ts_code ) );
 
 echo "\n$pass passed, $fail failed\n";
 exit( $fail > 0 ? 1 : 0 );

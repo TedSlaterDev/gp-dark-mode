@@ -100,6 +100,74 @@ final class OGM_GPDM_AI {
 	}
 
 	/* ---------------------------------------------------------------------
+	 * Storing text safely on utf8mb3 tables (1.13.3)
+	 * ------------------------------------------------------------------- */
+
+	/**
+	 * A 4-byte UTF-8 character (U+10000 and up: emoji, mostly). On a utf8mb3
+	 * options table WordPress refuses the WHOLE write that contains one, and
+	 * update_option() just returns false.
+	 */
+	const ASTRAL = '/[\x{10000}-\x{10FFFF}]/u';
+
+	/** Plain text (notes, instructions): 4-byte characters → &#x…; entities. */
+	public static function storable_text( $text ) {
+		$out = preg_replace_callback(
+			self::ASTRAL,
+			function ( $m ) {
+				return '&#x' . strtoupper( dechex( mb_ord( $m[0], 'UTF-8' ) ) ) . ';';
+			},
+			(string) $text
+		);
+		return null === $out ? (string) $text : $out;
+	}
+
+	/**
+	 * CSS: 4-byte characters → CSS escapes, which mean the same character in
+	 * strings, identifiers and comments alike. Six hex digits ("\01F319") end
+	 * the escape by themselves, so no terminating space is needed for the
+	 * minifier to collapse.
+	 */
+	public static function storable_css( $css ) {
+		$out = preg_replace_callback(
+			self::ASTRAL,
+			function ( $m ) {
+				return sprintf( '\\%06X', mb_ord( $m[0], 'UTF-8' ) );
+			},
+			(string) $css
+		);
+		return null === $out ? (string) $css : $out;
+	}
+
+	/** The reverse of storable_text(), for a textarea the owner edits. */
+	public static function readable_text( $text ) {
+		$out = preg_replace_callback(
+			'/&#x(1[0-9A-Fa-f]{4}|10[0-9A-Fa-f]{4});/',
+			function ( $m ) {
+				return mb_chr( hexdec( $m[1] ), 'UTF-8' );
+			},
+			(string) $text
+		);
+		return null === $out ? (string) $text : $out;
+	}
+
+	/**
+	 * The reverse of storable_css(), for the Manual CSS box the owner edits
+	 * (1.14.0): a six-digit escape of a 4-byte character shows as the
+	 * character again. An escaped backslash before it is left alone.
+	 */
+	public static function readable_css( $css ) {
+		$out = preg_replace_callback(
+			'/(?<!\\\\)((?:\\\\\\\\)*)\\\\(0[1-9A-Fa-f][0-9A-Fa-f]{4}|10[0-9A-Fa-f]{4})/',
+			function ( $m ) {
+				return $m[1] . mb_chr( hexdec( $m[2] ), 'UTF-8' );
+			},
+			(string) $css
+		);
+		return null === $out ? (string) $css : $out;
+	}
+
+	/* ---------------------------------------------------------------------
 	 * Background-run status
 	 * ------------------------------------------------------------------- */
 
@@ -121,17 +189,58 @@ final class OGM_GPDM_AI {
 		$current = self::status();
 		$status  = array(
 			'state'    => $state,
-			'message'  => mb_substr( (string) $message, 0, 600 ),
+			// A provider error or a slice of the reply can hold an emoji,
+			// which a utf8mb3 table refuses, freezing the run (1.14.0).
+			'message'  => self::storable_text( mb_substr( (string) $message, 0, 600 ) ),
 			'started'  => ( 'running' === $state || null === $current ) ? time() : ( isset( $current['started'] ) ? (int) $current['started'] : time() ),
 			'finished' => ( 'running' === $state ) ? 0 : time(),
 		);
 		if ( 'running' === $state ) {
 			$status['phase']    = 'queued';
 			$status['phase_at'] = time();
-		} elseif ( null !== $current && isset( $current['mode'] ) ) {
-			$status['mode'] = $current['mode']; // Shown with the outcome.
+			// Each run has an id (1.13.3), passed to its cron event: a late
+			// event or a late finish from an older run can then tell the
+			// status isn't its own any more and leave it alone.
+			$status['run'] = bin2hex( random_bytes( 8 ) );
+		} elseif ( null !== $current ) {
+			if ( isset( $current['mode'] ) ) {
+				$status['mode'] = $current['mode']; // Shown with the outcome.
+			}
+			if ( isset( $current['run'] ) ) {
+				$status['run'] = $current['run']; // Closed, but still this run's.
+			}
 		}
 		update_option( self::STATUS_KEY, $status, false );
+		return $status;
+	}
+
+	/**
+	 * Claim a queued run for the cron worker: its id when the status is that
+	 * run, still queued and still live — otherwise null, and the worker makes
+	 * no provider call. An event scheduled before 1.13.3 carries no id; it
+	 * takes whichever run is queued, as it always did.
+	 *
+	 * @return string|null
+	 */
+	public static function claim_run( $run_id ) {
+		$status = self::status();
+		if ( null === $status || 'running' !== $status['state'] || null !== self::stale_reason( $status ) ) {
+			return null;
+		}
+		if ( isset( $status['phase'] ) && 'queued' !== $status['phase'] ) {
+			return null; // A worker already has it.
+		}
+		$current = isset( $status['run'] ) ? (string) $status['run'] : '';
+		if ( '' !== (string) $run_id && $current !== (string) $run_id ) {
+			return null;
+		}
+		return $current;
+	}
+
+	/** Whether the stored status (running or closed) belongs to this run. */
+	public static function owns_status( $run ) {
+		$status = self::status();
+		return null !== $status && ( isset( $status['run'] ) ? (string) $status['run'] : '' ) === (string) $run;
 	}
 
 	/** Merge fields into the current status (creating a running one if none). */
@@ -146,7 +255,7 @@ final class OGM_GPDM_AI {
 			);
 		}
 		if ( isset( $fields['message'] ) ) {
-			$fields['message'] = mb_substr( (string) $fields['message'], 0, 600 );
+			$fields['message'] = self::storable_text( mb_substr( (string) $fields['message'], 0, 600 ) );
 		}
 		update_option( self::STATUS_KEY, array_merge( $status, $fields ), false );
 	}
@@ -195,7 +304,9 @@ final class OGM_GPDM_AI {
 			$effort   = isset( $status['effort'] ) ? $status['effort'] : null;
 			$at       = isset( $status['phase_at'] ) ? (int) $status['phase_at'] : $started;
 			$deadline = $at + self::effort_timeout( $effort ) + 60;
-			if ( $now < $deadline && $now - $started < self::RUN_TIMEOUT ) {
+			// From phase_at only (SPEC): measuring from the click as well ruled
+			// a live Max call dead when the cron queue had been slow (1.13.3).
+			if ( $now < $deadline ) {
 				return null;
 			}
 			return 'host_stopped';
@@ -243,6 +354,11 @@ final class OGM_GPDM_AI {
 				return self::status();
 			}
 			if ( null !== $why ) {
+				// A run that never left the queue still has its cron event:
+				// remove it, so WP-Cron can't make the paid call later.
+				if ( ( ! isset( $status['phase'] ) || 'queued' === $status['phase'] ) && function_exists( 'wp_unschedule_hook' ) ) {
+					wp_unschedule_hook( 'ogm_gpdm_run_ai_review' );
+				}
 				self::set_status( 'error', $why );
 				return self::status();
 			}
@@ -339,12 +455,53 @@ final class OGM_GPDM_AI {
 
 	/**
 	 * Claude models that take the effort parameter and the server-side
-	 * refusal fallback: the 5 family plus Opus 4.6–4.8 and Sonnet 4.6. Haiku
-	 * 5.5 has no fallback target of its own, but the API accepts
-	 * fallbacks:"default" there and simply keeps the refusal.
+	 * refusal fallback: every Claude model of generation 5 or later, whatever
+	 * its family name, plus Opus 4.6–4.8 and Sonnet 4.6. Haiku 5.5 has no
+	 * fallback target of its own, but the API accepts fallbacks:"default"
+	 * there and simply keeps the refusal.
+	 *
+	 * Version-aware since 1.14.0. It used to list today's families, while
+	 * "Provider default" follows the newest Opus after Refresh models: the
+	 * next release (claude-opus-6) would have been sent no effort and given
+	 * the 16,000-token allowance — the 1.7.1 failure, where a thinking model
+	 * spent its whole allowance before writing any CSS.
 	 */
-	private static function is_effort_claude( $model ) {
-		return (bool) preg_match( '/^claude-(fable|opus-5|opus-4-[6-8]|sonnet-5|sonnet-4-6|haiku-5)/', strtolower( (string) $model ) );
+	public static function is_effort_claude( $model ) {
+		$model = strtolower( (string) $model );
+		if ( preg_match( '/^claude-(?:opus-4-[6-8]|sonnet-4-6)(?:$|[^0-9])/', $model ) ) {
+			return true;
+		}
+		return (bool) ( preg_match( '/^claude-[a-z]+-(\d+)/', $model, $m ) && (int) $m[1] >= 5 );
+	}
+
+	/**
+	 * Models the API refused the effort or fallbacks parameter for (1.14.0):
+	 * a 400 naming one of them, remembered so later reviews leave both out.
+	 * The reply allowance and time limit still follow the Effort setting,
+	 * since such a model is a current one. Unregistered, non-autoloaded.
+	 */
+	const PLAIN_MODELS_KEY = 'ogm_gpdm_ai_plain_models';
+
+	/** Whether the effort and fallbacks parameters are sent to this Claude model. */
+	public static function sends_effort_params( $model ) {
+		$plain = get_option( self::PLAIN_MODELS_KEY, array() );
+		return self::is_effort_claude( $model ) && ! ( is_array( $plain ) && in_array( strtolower( (string) $model ), $plain, true ) );
+	}
+
+	/** Remember that a model refuses the effort / fallbacks parameters. */
+	private static function remember_plain_model( $model ) {
+		$plain = get_option( self::PLAIN_MODELS_KEY, array() );
+		$plain = is_array( $plain ) ? $plain : array();
+		$model = strtolower( (string) $model );
+		if ( ! in_array( $model, $plain, true ) ) {
+			$plain[] = $model;
+			update_option( self::PLAIN_MODELS_KEY, array_slice( $plain, -20 ), false );
+		}
+	}
+
+	/** Whether an API error message is about the effort or fallbacks parameter. */
+	private static function names_effort_params( $message ) {
+		return (bool) preg_match( '/\b(?:effort|output_config|fallbacks?)\b/i', (string) $message );
 	}
 
 	/* ---------------------------------------------------------------------
@@ -424,9 +581,9 @@ final class OGM_GPDM_AI {
 			'ids'     => $ids,
 			'updated' => time(),
 		);
-		update_option( self::MODELS_KEY, $all, false );
+		$saved = OGM_GP_Dark_Mode::save_option( self::MODELS_KEY, $all, false );
 
-		return $ids;
+		return is_wp_error( $saved ) ? $saved : $ids;
 	}
 
 	/** GET https://api.anthropic.com/v1/models — claude-* ids or WP_Error. */
@@ -713,7 +870,14 @@ final class OGM_GPDM_AI {
 			// Unfenced response that is clearly CSS. An UNCLOSED fence never
 			// takes this path: that is a truncated/malformed reply, and
 			// treating it as CSS would store prose + half a stylesheet.
-			$css = trim( $text );
+			// Since 1.13.3 leading prose becomes the notes, and what's left
+			// must be a whole stylesheet — not one cut off or trailing prose.
+			require_once __DIR__ . '/class-ogm-gpdm-css.php';
+			$split = OGM_GPDM_CSS::split_leading_prose( $text );
+			if ( OGM_GPDM_CSS::is_complete( $split['css'] ) ) {
+				$css   = $split['css'];
+				$notes = $split['notes'];
+			}
 		}
 
 		if ( '' === $css ) {
@@ -738,10 +902,18 @@ final class OGM_GPDM_AI {
 	 * @return true|string|WP_Error true = proposal stored; 'submitted' = a
 	 *                              background job is running; WP_Error.
 	 */
-	public static function run_review( OGM_GP_Dark_Mode $plugin ) {
+	public static function run_review( OGM_GP_Dark_Mode $plugin, $run = null ) {
 		$req = self::prepare( $plugin );
 		if ( is_wp_error( $req ) ) {
 			return $req;
+		}
+		// The bundle can take a while: if the run was ruled dead or replaced
+		// meanwhile, don't make a paid call for it.
+		if ( null !== $run ) {
+			$now = self::status();
+			if ( null === $now || 'running' !== $now['state'] || ! self::owns_status( $run ) ) {
+				return new WP_Error( 'ogm_gpdm_ai_superseded', __( 'This review was replaced or ended before it was sent.', 'gp-dark-mode' ) );
+			}
 		}
 
 		if ( self::uses_background( $plugin->settings() ) ) {
@@ -815,10 +987,18 @@ final class OGM_GPDM_AI {
 		if ( '' === trim( $text ) ) {
 			return new WP_Error( 'ogm_gpdm_ai_paste_empty', __( 'Paste the reply (or the CSS) first.', 'gp-dark-mode' ) );
 		}
-		if ( false === strpos( $text, '```' ) && false !== strpos( $text, '{' ) && false === strpos( $text, 'data-theme' ) ) {
-			// Bare CSS without a fence: extract_css() wants a data-theme selector
-			// as proof it's dark-mode CSS, so wrap it rather than reject it.
-			$text = "```css\n" . $text . "\n```";
+		if ( false === strpos( $text, '```' ) && false !== strpos( $text, '{' ) ) {
+			// No fence — bare CSS, or a reply copied as rendered text, which
+			// drops the ``` lines (1.13.3). Prose before the first rule
+			// becomes the notes; the rest must be a whole stylesheet, so a
+			// selection cut off part-way can't replace the AI layer.
+			require_once __DIR__ . '/class-ogm-gpdm-css.php';
+			$split = OGM_GPDM_CSS::split_leading_prose( $text );
+			if ( ! OGM_GPDM_CSS::is_complete( $split['css'] ) ) {
+				return new WP_Error( 'ogm_gpdm_ai_incomplete_paste', __( 'That doesn’t look like a whole stylesheet — it may be cut off, or the reply was copied without its code block. Paste the ```css block from the reply (its Copy button takes it whole).', 'gp-dark-mode' ) );
+			}
+			// Fenced, so extract_css() takes it as is (no data-theme needed).
+			$text = ( '' !== $split['notes'] ? $split['notes'] . "\n\n" : '' ) . "```css\n" . $split['css'] . "\n```";
 		}
 		$stored = self::store_proposal( $text, __( 'Pasted', 'gp-dark-mode' ), __( 'Claude in Chrome', 'gp-dark-mode' ) );
 		if ( is_wp_error( $stored ) && 'ogm_gpdm_ai_no_css' === $stored->get_error_code() ) {
@@ -843,17 +1023,19 @@ final class OGM_GPDM_AI {
 
 		// autoload=false: the proposal is admin-screen-only state, potentially
 		// tens of KB — it must not ride along on every front-end page load.
-		update_option(
-			self::PROPOSAL_KEY,
-			array(
-				'css'      => OGM_GP_Dark_Mode::sanitize_css( $parsed['css'] ),
-				'notes'    => $parsed['notes'],
-				'provider' => $provider,
-				'model'    => $model,
-				'created'  => gmdate( 'Y-m-d H:i:s' ),
-			),
-			false
+		// storable_*: one emoji would make a utf8mb3 table refuse the write.
+		$proposal = array(
+			'css'      => self::storable_css( OGM_GP_Dark_Mode::sanitize_css( $parsed['css'] ) ),
+			'notes'    => self::storable_text( $parsed['notes'] ),
+			'provider' => $provider,
+			'model'    => $model,
+			'created'  => gmdate( 'Y-m-d H:i:s' ),
 		);
+		// Read back: a refused write must be an error, never "a proposal is
+		// ready" over whatever proposal was stored before.
+		if ( is_wp_error( OGM_GP_Dark_Mode::save_option( self::PROPOSAL_KEY, $proposal, false ) ) ) {
+			return new WP_Error( 'ogm_gpdm_ai_store_failed', __( 'The reply came back, but the database refused to save it as a proposal, so nothing changed. Run the review again; if it keeps happening, check the site’s database error log.', 'gp-dark-mode' ) );
+		}
 
 		return true;
 	}
@@ -986,12 +1168,13 @@ final class OGM_GPDM_AI {
 	}
 
 	/** Call the Anthropic Messages API. Returns response text or WP_Error. */
-	private static function call_anthropic( $key, $model, $system, $user, $effort = null ) {
+	private static function call_anthropic( $key, $model, $system, $user, $effort = null, $plain = false ) {
 		$budget  = self::max_tokens( $effort, 'anthropic', $model );
-		$body    = self::anthropic_params( $model, $system, $user, $effort, $budget );
+		$extras  = ! $plain && self::sends_effort_params( $model );
+		$body    = self::anthropic_params( $model, $system, $user, $effort, $budget, $extras );
 		$headers = self::anthropic_headers( $key );
 
-		if ( self::is_effort_claude( $model ) ) {
+		if ( $extras ) {
 			// Server-side refusal fallbacks: if a safety classifier declines,
 			// the API retries a category-appropriate fallback model itself.
 			// Direct calls only — the Batches API rejects the parameter.
@@ -1017,6 +1200,13 @@ final class OGM_GPDM_AI {
 
 		if ( 200 !== $code ) {
 			$msg = isset( $json['error']['message'] ) ? $json['error']['message'] : ( 'HTTP ' . $code );
+			// A model that refuses the effort or fallbacks parameter (one
+			// released after this version, say): a 400 isn't billed, so try
+			// once more without them, and leave them out from now on (1.14.0).
+			if ( 400 === $code && $extras && self::names_effort_params( $msg ) ) {
+				self::remember_plain_model( $model );
+				return self::call_anthropic( $key, $model, $system, $user, $effort, true );
+			}
 			return new WP_Error( 'ogm_gpdm_ai_http', 'Anthropic: ' . $msg );
 		}
 		return self::anthropic_message_text( $json, $budget, $effort );
@@ -1032,7 +1222,7 @@ final class OGM_GPDM_AI {
 	}
 
 	/** Messages API parameters, shared by the direct call and the batch request. */
-	private static function anthropic_params( $model, $system, $user, $effort, $budget ) {
+	private static function anthropic_params( $model, $system, $user, $effort, $budget, $send_effort = null ) {
 		$params = array(
 			'model'      => $model,
 			'max_tokens' => $budget,
@@ -1045,7 +1235,7 @@ final class OGM_GPDM_AI {
 			),
 		);
 		// Reasoning effort, resolved by effort_for() from the Effort setting.
-		if ( self::is_effort_claude( $model ) && null !== $effort ) {
+		if ( null !== $effort && ( null === $send_effort ? self::sends_effort_params( $model ) : $send_effort ) ) {
 			$params['output_config'] = array( 'effort' => $effort );
 		}
 		return $params;
@@ -1282,9 +1472,31 @@ final class OGM_GPDM_AI {
 			return;
 		}
 
+		$model = isset( $status['model'] ) ? (string) $status['model'] : '';
+		if ( 'error' === $poll['state'] && 'anthropic' === $provider && 'ogm_gpdm_ai_http' === $poll['error']->get_error_code() && self::sends_effort_params( $model ) && self::names_effort_params( $poll['error']->get_error_message() ) ) {
+			// The batch request was refused for the effort parameter (1.14.0).
+			self::remember_plain_model( $model );
+			$poll['error'] = new WP_Error( 'ogm_gpdm_ai_http', $poll['error']->get_error_message() . ' ' . __( 'This model doesn’t take the Effort setting, so the plugin leaves it out from now on. Run the review again — the refused request wasn’t billed.', 'gp-dark-mode' ) );
+		}
+
 		$outcome = ( 'done' === $poll['state'] )
-			? self::store_proposal( $poll['text'], $provider, isset( $status['model'] ) ? (string) $status['model'] : '' )
+			? self::store_proposal( $poll['text'], $provider, $model )
 			: $poll['error'];
+		if ( is_wp_error( $outcome ) && 'ogm_gpdm_ai_store_failed' === $outcome->get_error_code() ) {
+			// The result is in but the database refused it. Keep the
+			// provider's copy and try again at the next check, twice more,
+			// before giving up on a paid result (1.14.0).
+			$tries = isset( $status['store_failures'] ) ? (int) $status['store_failures'] + 1 : 1;
+			if ( $tries < 3 ) {
+				self::patch_status(
+					array(
+						'store_failures' => $tries,
+						'message'        => self::background_note( $provider ) . ' ' . __( '(The result is in, but saving it failed — the next check tries again.)', 'gp-dark-mode' ),
+					)
+				);
+				return;
+			}
+		}
 		if ( is_wp_error( $outcome ) ) {
 			self::set_status( 'error', $outcome->get_error_message() );
 		} else {
@@ -1458,10 +1670,18 @@ final class OGM_GPDM_AI {
 	}
 
 	/**
-	 * Cancel the running background job (best effort at the provider) and
-	 * close the run. A direct call can't be stopped once it's in flight.
+	 * Cancel the running background job. A direct call can't be stopped once
+	 * it's in flight.
 	 *
-	 * @return true|WP_Error
+	 * Since 1.13.3 the provider's answer counts: a cancel that fails (timeout,
+	 * 5xx, an unexpected 4xx) is reported and the run stays tracked, since it
+	 * is still running and billing. OpenAI cancels at once, so the run closes
+	 * and the stored response is deleted. Anthropic deletes a batch only once
+	 * it has ended, so the run stays open as 'canceling' and check_job()
+	 * closes it and deletes the batch when Anthropic reports it ended.
+	 *
+	 * @return true|string|WP_Error true (closed), 'canceling' (Anthropic is
+	 *                              stopping the batch) or an error.
 	 */
 	public static function cancel_job( OGM_GP_Dark_Mode $plugin ) {
 		$status = self::status();
@@ -1474,8 +1694,9 @@ final class OGM_GPDM_AI {
 		$provider = isset( $status['provider'] ) && 'openai' === $status['provider'] ? 'openai' : 'anthropic';
 		$key      = $plugin->ai_key_for( $provider );
 		if ( '' !== $key ) {
-			$url = ( 'openai' === $provider ? self::OPENAI_RESPONSES_URL : self::ANTHROPIC_BATCH_URL ) . '/' . rawurlencode( (string) $status['job']['id'] ) . '/cancel';
-			wp_remote_post(
+			$job_id   = (string) $status['job']['id'];
+			$url      = ( 'openai' === $provider ? self::OPENAI_RESPONSES_URL : self::ANTHROPIC_BATCH_URL ) . '/' . rawurlencode( $job_id ) . '/cancel';
+			$response = wp_remote_post(
 				$url,
 				array(
 					'timeout' => 15,
@@ -1483,6 +1704,31 @@ final class OGM_GPDM_AI {
 					'body'    => '{}',
 				)
 			);
+			$code = is_wp_error( $response ) ? 0 : (int) wp_remote_retrieve_response_code( $response );
+			// 409: the job can no longer be canceled (it already ended); the
+			// collector below picks up whatever it ended with.
+			if ( ( $code < 200 || $code > 299 ) && 409 !== $code ) {
+				return new WP_Error(
+					'ogm_gpdm_ai_cancel_failed',
+					sprintf(
+						/* translators: 1: provider name, 2: error detail. */
+						__( 'Couldn’t cancel: %1$s didn’t confirm it (%2$s). The review is still running — try again in a moment.', 'gp-dark-mode' ),
+						'openai' === $provider ? 'OpenAI' : 'Anthropic',
+						is_wp_error( $response ) ? $response->get_error_message() : 'HTTP ' . $code
+					)
+				);
+			}
+			if ( 'anthropic' === $provider ) {
+				self::patch_status(
+					array(
+						'canceling' => 1,
+						'message'   => __( 'Canceling — waiting for Anthropic to stop the batch. This page updates when it has.', 'gp-dark-mode' ),
+					)
+				);
+				self::schedule_check( 30 );
+				return 'canceling';
+			}
+			self::forget_job( $provider, $key, $job_id );
 		}
 		self::set_status( 'error', __( 'Review canceled.', 'gp-dark-mode' ) );
 		return true;
@@ -1522,7 +1768,11 @@ final class OGM_GPDM_AI {
 			return new WP_Error( 'ogm_gpdm_ai_no_proposal', __( 'No proposal to apply.', 'gp-dark-mode' ) );
 		}
 
-		update_option(
+		// Every write is checked (1.14.0): when the backup can't be saved
+		// nothing changes, and when the stylesheet can't be, the previous
+		// backup is put back and the proposal stays, to be applied again.
+		$old_backup = get_option( self::BACKUP_KEY, null );
+		$saved      = OGM_GP_Dark_Mode::save_option(
 			self::BACKUP_KEY,
 			array(
 				'css'     => self::ai_css(),
@@ -1530,10 +1780,21 @@ final class OGM_GPDM_AI {
 			),
 			false
 		);
+		if ( is_wp_error( $saved ) ) {
+			return $saved;
+		}
 
 		// AI_CSS_KEY is unregistered (no sanitizer re-entry) and autoloaded
 		// (front-end state). Sanitize the CSS itself on write.
-		update_option( self::AI_CSS_KEY, OGM_GP_Dark_Mode::sanitize_css( $prop['css'] ), true );
+		$saved = OGM_GP_Dark_Mode::save_option( self::AI_CSS_KEY, self::storable_css( OGM_GP_Dark_Mode::sanitize_css( $prop['css'] ) ), true );
+		if ( is_wp_error( $saved ) ) {
+			if ( is_array( $old_backup ) ) {
+				update_option( self::BACKUP_KEY, $old_backup, false );
+			} else {
+				delete_option( self::BACKUP_KEY );
+			}
+			return $saved;
+		}
 		delete_option( self::PROPOSAL_KEY );
 
 		return true;
@@ -1552,17 +1813,25 @@ final class OGM_GPDM_AI {
 			return new WP_Error( 'ogm_gpdm_ai_no_backup', __( 'No backup to restore.', 'gp-dark-mode' ) );
 		}
 
-		update_option(
+		// The stylesheet first: if it can't be saved, nothing has changed.
+		// If the backup slot then can't take the current stylesheet, the
+		// current one goes back, so the swap never loses either (1.14.0).
+		$current = self::ai_css();
+		$saved   = OGM_GP_Dark_Mode::save_option( self::AI_CSS_KEY, self::storable_css( OGM_GP_Dark_Mode::sanitize_css( $backup['css'] ) ), true );
+		if ( is_wp_error( $saved ) ) {
+			return $saved;
+		}
+		$saved = OGM_GP_Dark_Mode::save_option(
 			self::BACKUP_KEY,
 			array(
-				'css'     => self::ai_css(),
+				'css'     => $current,
 				'created' => gmdate( 'Y-m-d H:i:s' ),
 			),
 			false
 		);
-
-		update_option( self::AI_CSS_KEY, OGM_GP_Dark_Mode::sanitize_css( $backup['css'] ), true );
-
-		return true;
+		if ( is_wp_error( $saved ) ) {
+			update_option( self::AI_CSS_KEY, $current, true );
+		}
+		return $saved;
 	}
 }

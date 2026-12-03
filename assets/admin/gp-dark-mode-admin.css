@@ -1,14 +1,30 @@
 /* ==========================================================================
-   GP Dark Mode — admin styles (Orchard Grove Media design system)
+   GP Dark Mode — admin styles (Orchard Grove Media layout: header, tabs,
+   white cards, sidebar)
+
+   Brand (1.13.2): "Velvet Moon" from the GP Dark Mode brand kit. Plum
+   #492743 carries buttons, focus rings and tab text (12.7:1 on white);
+   twilight #795077 small accent text and icons (6.5:1); lavender #AB83BD is
+   artwork and rules only (3.1:1 on white, never text); pale lilac #F3E7F6
+   tints; night #302033 hovers. Success stays WordPress green.
    ========================================================================== */
 
-.ogm-gpdm-screen { max-width: 1120px; }
+.ogm-gpdm-screen {
+	max-width: 1120px;
+	--gpdm-plum: #492743;
+	--gpdm-night: #302033;
+	--gpdm-twilight: #795077;
+	--gpdm-lavender: #ab83bd;
+	--gpdm-pale: #f3e7f6;
+	--gpdm-tint-line: #e4d3ea;
+	--gpdm-success: #008a20;
+}
 
 /* AI Review diff table. */
 .ogm-gpdm-ai-diff {
 	max-height: 420px;
 	overflow: auto;
-	border: 1px solid #d7e6cc;
+	border: 1px solid var(--gpdm-tint-line);
 	border-radius: 8px;
 	margin: 8px 0;
 }
@@ -61,13 +77,14 @@
 .ogm-gpdm-tabs .nav-tab-active,
 .ogm-gpdm-tabs .nav-tab-active:hover {
 	background: #fff; /* = .ogm-gpdm-card background: seamless. */
-	color: #1d2327;
+	color: var(--gpdm-plum);
 	border-bottom: 1px solid #fff;
+	box-shadow: inset 0 3px 0 var(--gpdm-lavender); /* brand edge; no layout shift */
 }
 .ogm-gpdm-tabs .nav-tab:focus,
 .ogm-gpdm-tabs .nav-tab:focus-visible {
 	box-shadow: none;
-	outline: 2px solid #5b8c3e;
+	outline: 2px solid var(--gpdm-plum);
 	outline-offset: -2px;
 }
 
@@ -116,9 +133,9 @@ a.button.ogm-gpdm-danger-btn:hover {
 
 /* "(detected)" badge next to auto-detected integration modules. */
 .ogm-gpdm-detected {
-	color: #4b7a3f;
-	background: #eef4e8;
-	border: 1px solid #d7e6cc;
+	color: var(--gpdm-twilight);
+	background: var(--gpdm-pale);
+	border: 1px solid var(--gpdm-tint-line);
 	border-radius: 10px;
 	padding: 1px 8px;
 	font-size: 11px;
@@ -139,39 +156,30 @@ a.button.ogm-gpdm-danger-btn:hover {
 	align-items: center;
 	gap: .85rem;
 }
-.ogm-gpdm-mark {
-	display: flex;
-	align-items: center;
-	justify-content: center;
-	width: 46px;
-	height: 46px;
-	border-radius: 12px;
-	background: #eef4e8;
-	border: 1px solid #d7e6cc;
-	color: #4b7a3f;
-}
-.ogm-gpdm-mark .dashicons {
-	font-size: 26px;
-	width: 26px;
-	height: 26px;
-}
-.ogm-gpdm-brand-text h1 {
+/* The logo is the h1 (alt text = the name); WP's own .wrap h1 padding and
+   font size would only add space around the image. */
+.ogm-gpdm-brand-text h1.ogm-gpdm-logo {
 	margin: 0;
 	padding: 0;
-	font-size: 1.5rem;
-	line-height: 1.2;
+	line-height: 0;
+}
+.ogm-gpdm-logo img {
+	display: block;
+	width: 260px;
+	max-width: 100%;
+	height: auto;
 }
 .ogm-gpdm-tagline {
-	margin: .15rem 0 0;
+	margin: .45rem 0 0;
 	color: #646970;
 	font-size: .85rem;
 }
 .ogm-gpdm-version {
 	font-weight: 600;
 	font-size: .8rem;
-	color: #4b7a3f;
-	background: #eef4e8;
-	border: 1px solid #d7e6cc;
+	color: var(--gpdm-twilight);
+	background: var(--gpdm-pale);
+	border: 1px solid var(--gpdm-tint-line);
 	border-radius: 999px;
 	padding: .2rem .7rem;
 }
@@ -212,8 +220,8 @@ a.button.ogm-gpdm-danger-btn:hover {
 	border-radius: 6px;
 }
 .ogm-gpdm-card .form-table select:focus {
-	border-color: #5b8c3e;
-	box-shadow: 0 0 0 1px #5b8c3e;
+	border-color: var(--gpdm-plum);
+	box-shadow: 0 0 0 1px var(--gpdm-plum);
 }
 
 /* "Review complete" status: green note + the Load-the-proposal button
@@ -226,7 +234,7 @@ a.button.ogm-gpdm-danger-btn:hover {
 	vertical-align: middle;
 }
 #ogm-gpdm-review-status .ogm-gpdm-ai-done {
-	color: #5b8c3e;
+	color: var(--gpdm-success);
 	font-weight: 600;
 }
 #ogm-gpdm-review-status .button {
@@ -257,7 +265,7 @@ a.button.ogm-gpdm-danger-btn:hover {
 	left: 0;
 	bottom: 0;
 	width: 0%;
-	background: linear-gradient(90deg, #05070f, #101a33 60%, #27355e);
+	background: linear-gradient(90deg, #140d16, #302033 60%, #4e3456); /* the brand's night */
 	transition: width .95s linear;
 }
 .ogm-gpdm-progress-fill::after { /* stars, twinkling */
@@ -323,20 +331,45 @@ a.button.ogm-gpdm-danger-btn:hover {
 	}
 }
 
-/* Brand-green primary button, scoped to our screen */
+/* Plum buttons, scoped to our screen: primary filled, secondary outlined
+   (the red Danger Zone button keeps its own colours). */
 .ogm-gpdm-screen .button-primary {
-	background: #5b8c3e;
-	border-color: #4b7a3f;
+	background: var(--gpdm-plum);
+	border-color: var(--gpdm-plum);
+	color: #fff;
 	box-shadow: none;
 	text-shadow: none;
 }
-.ogm-gpdm-screen .button-primary:hover,
-.ogm-gpdm-screen .button-primary:focus {
-	background: #4b7a3f;
-	border-color: #2c4f22;
+.ogm-gpdm-screen .button-primary:not(:disabled):hover,
+.ogm-gpdm-screen .button-primary:not(:disabled):focus {
+	background: var(--gpdm-night);
+	border-color: var(--gpdm-night);
+	color: #fff;
 }
-.ogm-gpdm-screen .button-primary:focus {
-	box-shadow: 0 0 0 1px #fff, 0 0 0 3px rgba(91, 140, 62, .5);
+.ogm-gpdm-screen .button-primary:not(:disabled):focus {
+	box-shadow: 0 0 0 1px #fff, 0 0 0 3px rgba(73, 39, 67, .5);
+}
+.ogm-gpdm-screen .button:not(.button-primary):not(.ogm-gpdm-danger-btn):not(:disabled) {
+	color: var(--gpdm-plum);
+	border-color: var(--gpdm-plum);
+	background: #fff;
+}
+.ogm-gpdm-screen .button:not(.button-primary):not(.ogm-gpdm-danger-btn):not(:disabled):hover {
+	color: var(--gpdm-night);
+	border-color: var(--gpdm-night);
+	background: var(--gpdm-pale);
+}
+.ogm-gpdm-screen .button:not(.button-primary):not(.ogm-gpdm-danger-btn):not(:disabled):focus {
+	border-color: var(--gpdm-plum);
+	box-shadow: 0 0 0 1px var(--gpdm-plum);
+}
+/* Links inside the cards: twilight, plum on hover. */
+.ogm-gpdm-card a:not(.button):not(.nav-tab) {
+	color: var(--gpdm-twilight);
+}
+.ogm-gpdm-card a:not(.button):not(.nav-tab):hover,
+.ogm-gpdm-card a:not(.button):not(.nav-tab):focus {
+	color: var(--gpdm-plum);
 }
 
 /* ---------- Sidebar ---------- */
@@ -367,7 +400,7 @@ a.button.ogm-gpdm-danger-btn:hover {
 	border-radius: 50%;
 	background: #c3c4c7;
 }
-.ogm-gpdm-dot.is-on { background: #5b8c3e; }
+.ogm-gpdm-dot.is-on { background: var(--gpdm-twilight); }
 
 .ogm-gpdm-aside-card code {
 	background: #f6f7f7;
@@ -408,8 +441,8 @@ a.button.ogm-gpdm-danger-btn:hover {
 	overflow: hidden;
 }
 .ogm-gpdm-css-field .CodeMirror-focused {
-	border-color: #5b8c3e;
-	box-shadow: 0 0 0 1px #5b8c3e;
+	border-color: var(--gpdm-plum);
+	box-shadow: 0 0 0 1px var(--gpdm-plum);
 }
 
 @media screen and (max-width: 960px) {
@@ -486,7 +519,7 @@ a.button.ogm-gpdm-danger-btn:hover {
 
 /* Manual tab tip (1.11.2). */
 .ogm-gpdm-manual-tip {
-	border-left: 3px solid #5b8c3e;
+	border-left: 3px solid var(--gpdm-lavender);
 	padding-left: .75em;
 }
 
@@ -499,7 +532,7 @@ a.button.ogm-gpdm-danger-btn:hover {
 	display: none;
 }
 #ogm-gpdm-import-preview {
-	border-left: 3px solid #5b8c3e;
+	border-left: 3px solid var(--gpdm-lavender);
 	padding: .25rem 0 .25rem .9rem;
 	margin: .75rem 0;
 }

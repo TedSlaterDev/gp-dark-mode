@@ -4,6 +4,7 @@
  * The initial theme is already applied by the inline head script, which also
  * exposes its config on window.ogmGpdm. This script wires up the toggle button
  * and, when configured, keeps unsaved visitors in sync with their OS theme.
+ * Since 1.15.0 it also wires up the reader text size buttons.
  */
 (function () {
   var html = document.documentElement;
@@ -139,6 +140,68 @@
       });
     })(toggles[t]);
   }
+
+  // ---------- Reader text size (1.15.0) ----------
+  // The head script already put the saved size on <html> (data-text-size,
+  // absent for Normal) when the setting is on; these buttons change it.
+
+  var sizeButtons = document.querySelectorAll('.gpdm-text-size [data-gpdm-size]');
+
+  function currentSize() {
+    var s = html.getAttribute('data-text-size');
+    return s === 'large' || s === 'larger' ? s : 'normal';
+  }
+
+  function setSizePref(size) {
+    // Normal is the absence of a choice: clear both stores, so a cookie left
+    // from a visit without localStorage can't bring a larger size back.
+    if (size === 'normal') {
+      try {
+        if (hasLocalStorage) localStorage.removeItem('text-size');
+      } catch (e) {}
+      deleteCookie('text-size');
+      return;
+    }
+    try {
+      if (hasLocalStorage) {
+        localStorage.setItem('text-size', size);
+        return;
+      }
+    } catch (e) {}
+    setCookie('text-size', size, 365);
+  }
+
+  function syncSizeButtons(size) {
+    for (var i = 0; i < sizeButtons.length; i++) {
+      var b = sizeButtons[i];
+      b.setAttribute('aria-pressed', b.getAttribute('data-gpdm-size') === size ? 'true' : 'false');
+    }
+  }
+
+  function applySize(size) {
+    if (size === 'large' || size === 'larger') {
+      html.setAttribute('data-text-size', size);
+    } else {
+      size = 'normal';
+      html.removeAttribute('data-text-size');
+    }
+    syncSizeButtons(size);
+    setSizePref(size);
+  }
+
+  for (var s = 0; s < sizeButtons.length; s++) {
+    (function (btn) {
+      if (btn.getAttribute('data-gpdm-bound') === '1') {
+        return;
+      }
+      btn.setAttribute('data-gpdm-bound', '1');
+      // Native <button>s: Enter and Space already fire click.
+      btn.addEventListener('click', function () {
+        applySize(btn.getAttribute('data-gpdm-size'));
+      });
+    })(sizeButtons[s]);
+  }
+  syncSizeButtons(currentSize());
 
   // Follow live OS theme changes — but only for visitors who haven't chosen,
   // and only when the site is configured to respect the system preference.

@@ -4,7 +4,7 @@ Tags: dark mode, generatepress, dark theme, toggle, color scheme
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 1.13.1
+Stable tag: 1.15.0
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -17,6 +17,7 @@ GP Dark Mode adds a polished light/dark experience to GeneratePress:
 * **No flash of the wrong theme.** An inline head script sets the theme before first paint.
 * **Accessible toggle.** A `role="switch"` button in the GeneratePress menu bar (keyboard + screen-reader friendly). To place it anywhere else — including headers built with a Site Header Block Element or GenerateBlocks Navigation — use the **Dark Mode Toggle block** or the `[gp_dark_mode_toggle]` shortcode.
 * **Remembers the visitor's choice** via localStorage, with a cookie fallback.
+* **Text size buttons (optional).** Three A buttons next to the toggle let readers make the post text 15% or 30% larger. Headings, images, embeds and ads keep their size, and the choice is applied before first paint on every later page. Off until you turn it on.
 * **Optional system-preference matching** (`prefers-color-scheme`) for first-time visitors, with live updates when the OS theme changes.
 * **Clean CSS-variable framework** (`assets/css/gp-dark-mode.css`) you can recolor in one place.
 * **Layered styling**: framework mechanics → an optional **generated dark palette** derived from your GeneratePress Global Colors (usage-aware, WCAG contrast enforced, never alters typography — redefines GP's own CSS variables in dark mode) → **ten integration modules** (checkbox-gated dark CSS for GeneratePress chrome, RevContent/sbn native ads, Rumble ad iframes, Ad Inserter, AdSense, GiveWP, Forminator, Contact Form 7, WordPress Popular Posts, and core content; detectable ones pre-enabled on fresh installs) → the **AI stylesheet** (machine-owned, filled only by proposals you approve) → your **Manual CSS**, which loads last, always wins, and is never touched by anything else. One settings tab per layer.
@@ -29,6 +30,7 @@ GP Dark Mode adds a polished light/dark experience to GeneratePress:
 * Default theme (Light / Dark)
 * Respect the visitor's system preference on first visit
 * Show the menu-bar toggle
+* Text size buttons for readers (off by default)
 * Recolor the navigation bar with the accent color in dark mode (off by default)
 * Generated dark palette (Layer 2): generate from the Global Colors, review, enable — with a Regenerate button. It also colors the toggle, dark links and alternate surfaces from your accent
 * Integration modules (Layer 3): per-vendor checkboxes with auto-detection badges
@@ -47,7 +49,7 @@ GP Dark Mode adds a polished light/dark experience to GeneratePress:
 == Frequently Asked Questions ==
 
 = Does it require GeneratePress? =
-The styling and toggle behavior work on any theme, but the automatic menu-bar placement uses a GeneratePress hook. On other themes, use the Dark Mode Toggle block or the `[gp_dark_mode_toggle]` shortcode.
+The styling and toggle behavior work on any theme, but the automatic menu-bar placement uses a GeneratePress hook. On other themes, use the Dark Mode Toggle block or the `[gp_dark_mode_toggle]` shortcode, and `[gp_text_size]` for the text size buttons.
 
 = How do I copy my dark mode from staging to the live site? =
 On staging, open Settings → GP Dark Mode → Settings and click Export settings. On the live site, choose that file under Import from a file: you'll see exactly what would change, then click Apply import. API keys aren't copied unless you tick Include API keys, and Undo import puts the live site back as it was. Don't use your host's "push staging to live" for this — it copies the whole database, posts and pages included.
@@ -60,6 +62,15 @@ Some hosts — WP Engine among them — end any request after about a minute, an
 
 = My header is built with blocks and the toggle doesn't appear =
 A Site Header Block Element (for example one holding a GenerateBlocks Navigation block) replaces GeneratePress's header, so there is no menu bar for the automatic toggle to join. Add the Dark Mode Toggle block to the header element where you want the switch. The settings page points this out when it finds a Site Header Block Element.
+
+= How do the text size buttons work? =
+Turn on "Text size buttons" on the Settings tab. Three A buttons (Normal, Large, Larger) then appear in the GeneratePress menu bar on posts and pages, just before the dark-mode switch; the front page and archives don't get them. To show them somewhere else as well, add the `[gp_text_size]` shortcode, for example in a Hook Element above the post content if your menu bar is hidden on phones.
+
+The three buttons take about 100 pixels of the menu bar. If yours is already nearly full, they can push it onto a second row at some window widths. To hide them from the menu bar at those widths, add a rule like this to the Manual CSS, with your own widths: `@media (min-width: 961px) and (max-width: 1079px) { .main-navigation .gpdm-text-size { display: none; } }`.
+
+Large makes the post text 115% of its normal size and Larger 130%. What grows is the text directly in the post: paragraphs, lists, quotes, tables, code and captions. Headings, images, embeds, ads and share buttons keep their size, and so does text inside block wrappers such as Group or Columns. Sizes grow from the text size of the post area, so a theme that sizes the post area (or the whole page) needs nothing more. If your theme gives paragraphs their own, larger size, set it again in the Manual CSS tab like this: `:root[data-text-size] .entry-content > p { font-size: calc(20px * var(--gpdm-text-scale)); }`.
+
+The reader's choice is kept in their own browser (localStorage, or a `text-size` cookie for a year when localStorage isn't available) and removed when they pick Normal again. The plugin never reads it on the server, so page caching keeps working.
 
 = How do I change the colors? =
 Click "Generate from Global Colors" on the Generated tab, review, and enable it: dark values are derived from your GeneratePress Global Colors, and the toggle, dark-mode links and alternate surfaces from your accent color. To change any color by hand, redefine its CSS variable in the Manual CSS tab (for example `html[data-theme="dark"] { --link: #8fd; }`). Form-field borders have their own variable, `--field-border`; keep it at 3:1 or more against the field and the page. The Manual CSS loads last and is never overwritten.
@@ -108,6 +119,37 @@ party. The contrast check loads your own pages in your browser, with
 scripts off; it contacts no third party either.
 
 == Changelog ==
+
+= 1.15.0 =
+* New: text size buttons for readers. Turn on "Text size buttons" on the Settings tab and three A buttons (Normal, Large, Larger) appear in the GeneratePress menu bar on posts and pages, just before the dark-mode switch. Large makes the post text 115% of its size and Larger 130%; headings, images, embeds and ads keep their size. The reader's choice is remembered in their browser and applied before the page first shows, so the text never jumps, and page caching keeps working. Use `[gp_text_size]` to place the buttons anywhere else. Off by default: nothing changes until you turn it on.
+* Tests: the buttons are checked in headless Chrome on a post page with a theme's own text, heading and ad sizes.
+
+= 1.14.0 =
+* New: a stylesheet layer that leaves something open, such as a missing `}`, an unclosed comment or quote, or a stray `;`, no longer breaks the CSS after it. All the plugin's layers and GeneratePress's own colors are printed in one style block, so one missing brace in the Manual CSS used to switch off GeneratePress's colors too, in light mode as well as dark. Each layer you or the AI wrote is now closed off where it ends, the way a browser closes a stylesheet file. Correct CSS prints exactly as before.
+* New: saving Manual CSS with a problem like that still saves it, with a warning that names the line. The Generated, AI and Manual tabs, an AI proposal and an import preview show the same warning.
+* New: after an update, administrators see a notice listing what visitors now see differently in dark mode since the version the site ran before, limited to changes that apply with its settings. The menu-bar change from 1.11.0 has a "Keep the accent-colored menu" button. Nothing changes until it's clicked. The plugin now records its version, so later notices list only what's new.
+* New: under the Effort setting, one line says what a review will send with the saved settings: the model, the effort, the reply allowance and the time limit.
+* Improved: Claude models from 5 onward, including ones released after this version, get the Effort setting. A model that refuses it is asked once more without it (the refused request isn't billed). It is then remembered and sent without it from now on.
+* Fixed: on sites whose database can't store emoji (utf8mb3), one emoji in the Manual CSS made WordPress refuse the whole settings save while the screen said "Settings saved". The same happened to imports, the contrast check and generated palettes. Emoji are now stored as escapes that look the same, and the Manual box shows them as typed.
+* Fixed: every database write is now checked. A write that fails is reported instead of "saved", and Apply, Restore and Import never leave things half-changed. A background review whose result couldn't be saved is collected again at the next check.
+* Fixed: the contrast check could cut an emoji in half when shortening long text, which made the whole check fail to save.
+* Tests: the closing-off is checked in headless Chrome against 16 kinds of broken layer. The printed CSS of two sample sites is kept as a reference, so a change visitors would see can't ship without its notice line.
+
+= 1.13.3 =
+* Fixed: a stylesheet layer with a quoted string over about 8 KB, such as an inline SVG image, made the print-time minifier return nothing, so dark mode disappeared from every page. Long strings now minify normally, and if the minifier ever fails it prints the stylesheet unminified instead of nothing.
+* Fixed (security hardening): two ways for Manual CSS, the AI stylesheet or the generated palette to close the `<style>` element they're printed in. One was a comment inside the tag name, which the minifier removed; the other was a nested tag that the clean-up itself put back together. Clean-up now repeats until nothing changes, and any `</style` or `</script` left in the printed CSS is escaped. Only administrators can edit these layers.
+* Fixed: undoing an import that carried an API key kept that key when the site had no key of its own before.
+* Fixed: on sites whose database tables can't store emoji (utf8mb3), a review reply with an emoji was silently lost, the page said a proposal was ready, and an older proposal was shown instead. Emoji in replies, pasted replies and review instructions are now stored as escapes that look the same, and a proposal the database refuses is reported as an error.
+* Fixed: a direct review at Max effort could be reported as stopped by the host while it was still running, when WP-Cron had been slow to start it. When it then finished, it could close a newer review and lose track of its background job. Each review now carries its own id, and a late or replaced one leaves the newer review alone. A review reported as never started can no longer start, and be billed, later.
+* Fixed: Cancel review reported success even when the provider didn't confirm, and never deleted the provider's stored copy of the request. A failed cancel now says so, and the review keeps running. OpenAI's copy is deleted right away. Anthropic's batch is followed until it has stopped and then deleted.
+* Fixed: with GP Premium's "Merge with content" header over a page hero, dark mode painted the transparent header as a solid bar. A header color that is partly transparent is no longer treated as a light surface either.
+* Fixed: a reply pasted without its code block, as copied from the rendered chat, was stored with its prose as part of the CSS. A selection cut off part-way was accepted as a whole stylesheet. Prose before the CSS now becomes the proposal's notes, and an incomplete stylesheet is refused with a note to paste the ```css block.
+* Fixed: on hosts that cache admin requests, Refresh models could keep showing an old error for up to 15 minutes.
+* Fixed: switching Provider kept the other provider's model selected, so the next review failed with "model does not exist". Each provider now gets back its own model choice, and a model saved under the wrong provider falls back to that provider's default.
+* Tests: a regression test for each fix, and a check that every admin AJAX request is protected from host caching.
+
+= 1.13.2 =
+* New look: the settings screen wears GP Dark Mode's new brand, a friendly night moth named Velvet Moon. The moth logo heads the screen, and buttons, focus rings and tabs use its plum, with lavender accents. Only the admin screen changes; nothing your visitors see is different.
 
 = 1.13.1 =
 * Fixed: with the generated palette on, form fields outside the main content area had borders that were hard to see in dark mode. These are fields in the header, top bar, footer and off-canvas widget areas, page heroes and hook elements, such as a search box or a newsletter sign-up. GeneratePress draws those borders in its Base color, which the generated palette turns into a dark surface: 1.16:1 against the field on GeneratePress's default colors. They now use `--field-border` like fields in the content area: on GeneratePress's default colors, that's 6.09:1 against the field and 6.73:1 against the area around it. Text inputs there keep GeneratePress's focus color. Without the generated palette, those fields stay light as before, and only their border changes, from near-white to grey. The navigation search and the search pop-up have no border and look the same as before. On other themes, fields anywhere on the page now get this border in dark mode, unless the theme's own field styles are more specific.

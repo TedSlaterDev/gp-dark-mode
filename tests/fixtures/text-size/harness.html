@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>text size harness</title></head>
+<body>
+<pre id="out">running</pre>
+<script>
+/*
+ * GP Dark Mode — reader text size in a real browser (1.15.0). Opens
+ * page.php in a frame once per scenario, one after another (they share
+ * localStorage), measures, clicks, and prints RESULT {json} for
+ * tests/browser.php.
+ */
+(function () {
+	var ids = ['p1', 'h3', 'li1', 'bq', 'bqp', 'ad-text', 'share-li', 'p-img', 'cap', 'td', 'nested', 'h1'];
+
+	function load(query) {
+		return new Promise(function (resolve) {
+			var f = document.createElement('iframe');
+			f.style.width = '1000px';
+			f.style.height = '900px';
+			f.onload = function () { resolve(f); };
+			f.src = 'page.php' + query;
+			document.body.appendChild(f);
+		});
+	}
+
+	function measure(f) {
+		var d = f.contentDocument;
+		var w = f.contentWindow;
+		var out = { size: d.documentElement.getAttribute('data-text-size'), theme: d.documentElement.getAttribute('data-theme'), px: {} };
+		ids.forEach(function (id) {
+			var el = id === 'h1' ? d.querySelector('h1') : d.getElementById(id);
+			out.px[id] = el ? parseFloat(w.getComputedStyle(el).fontSize) : null;
+		});
+		out.img = d.getElementById('img').getBoundingClientRect().width;
+		out.img2 = d.getElementById('img2').getBoundingClientRect().width;
+		out.pressed = [].map.call(d.querySelectorAll('#bar [data-gpdm-size]'), function (b) { return b.getAttribute('aria-pressed'); }).join(',');
+		out.pressed2 = [].map.call(d.querySelectorAll('#bar2 [data-gpdm-size]'), function (b) { return b.getAttribute('aria-pressed'); }).join(',');
+		var ls = null;
+		try { ls = w.localStorage.getItem('text-size'); } catch (e) { ls = 'error'; }
+		out.ls = ls;
+		var m = d.cookie.match(/(?:^|; )text-size=([^;]*)/);
+		out.cookie = m ? m[1] : null;
+		return out;
+	}
+
+	function click(f, size) {
+		f.contentDocument.querySelector('#bar [data-gpdm-size="' + size + '"]').click();
+	}
+
+	function buttonLook(f) {
+		var d = f.contentDocument;
+		var w = f.contentWindow;
+		var b = d.querySelector('#bar [data-gpdm-size="large"]');
+		var pressed = d.querySelector('#bar [aria-pressed="true"]');
+		var cs = w.getComputedStyle(b);
+		var ps = w.getComputedStyle(pressed);
+		b.focus();
+		var fs = w.getComputedStyle(b);
+		var r = b.getBoundingClientRect();
+		return {
+			color: cs.color,
+			bg: cs.backgroundColor,
+			focusBg: fs.backgroundColor,
+			padding: cs.paddingLeft,
+			unpressedLine: cs.borderBottomColor,
+			pressedLine: ps.borderBottomColor,
+			w: r.width,
+			h: r.height,
+			glyphs: [].map.call(d.querySelectorAll('#bar .gpdm-ts-btn svg'), function (s) { return s.getBoundingClientRect().height; }).join(','),
+			beforeToggle: !!(d.querySelector('#bar .gpdm-text-size') && d.querySelector('#bar .gpdm-text-size').nextElementSibling && d.querySelector('#bar .gpdm-text-size').nextElementSibling.classList.contains('dm-toggle'))
+		};
+	}
+
+	var result = {};
+	load('')
+		.then(function (f) {
+			result.fresh = measure(f);
+			result.look = buttonLook(f);
+			click(f, 'large');
+			result.clickLarge = measure(f);
+			f.contentDocument.querySelector('#bar .dm-toggle').click();
+			result.afterThemeToggle = measure(f);
+			click(f, 'larger');
+			result.clickLarger = measure(f);
+			result.lookLarger = buttonLook(f);
+			click(f, 'normal');
+			result.clickNormal = measure(f);
+			return load('?ls=large');
+		})
+		.then(function (f) {
+			result.savedLarge = measure(f);
+			result.savedLarge.beforeBody = f.contentWindow.gpdmBeforeBody;
+			return load('?ls=larger');
+		})
+		.then(function (f) {
+			result.savedLarger = measure(f);
+			result.savedLarger.beforeBody = f.contentWindow.gpdmBeforeBody;
+			return load('?cookie=larger');
+		})
+		.then(function (f) {
+			result.cookieOnly = measure(f);
+			result.cookieOnly.beforeBody = f.contentWindow.gpdmBeforeBody;
+			return load('?ls=huge');
+		})
+		.then(function (f) {
+			result.junk = measure(f);
+			return load('?nols=1');
+		})
+		.then(function (f) {
+			click(f, 'large');
+			result.noStorageLarge = measure(f);
+			click(f, 'normal');
+			result.noStorageNormal = measure(f);
+			document.getElementById('out').textContent = 'RESULT ' + JSON.stringify(result);
+		})
+		.catch(function (e) {
+			document.getElementById('out').textContent = 'ERROR ' + e;
+		});
+})();
+</script>
+</body></html>
